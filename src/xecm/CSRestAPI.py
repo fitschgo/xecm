@@ -2102,14 +2102,14 @@ class CSRestAPI:
                 for prop in f['fields']['properties']:
                     if f['fields']['properties'][prop].get('title'):
                         field_id = f'{prop}'
-                        field_name = ['fields']['properties'][prop].get('title')
+                        field_name = f['fields']['properties'][prop].get('title')
                         retval['map_names'][field_name] = field_id
                         retval['map_ids'][field_id] = field_name
                         if f['fields']['properties'][prop].get('items') and f['fields']['properties'][prop].get('items', {}).get('properties'):
                             for subprop in f['fields']['properties'][prop]['items']['properties']:
                                 if f['fields']['properties'][prop]['items']['properties'][subprop].get('title'):
                                     sub_field_id = f'{subprop}'
-                                    sub_field_name = ['fields']['properties'][prop]['items']['properties'][subprop].get('title')
+                                    sub_field_name = f['fields']['properties'][prop]['items']['properties'][subprop].get('title')
                                     retval['map_names'][f'{field_name}:{sub_field_name}'] = sub_field_id
                                     retval['map_ids'][sub_field_id] = f'{field_name}:{sub_field_name}'
 
