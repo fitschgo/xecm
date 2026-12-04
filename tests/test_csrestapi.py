@@ -33,6 +33,59 @@ SECRETS = [PASSWORD, CLIENT_SECRET, APIM_CLIENT_SECRET, OTCS_TICKET, OTDS_TICKET
 CONTENT = b'content of the document \x00\x01\x02' * 500
 
 
+def lr_page(title: str, content: str) -> str:
+    """ A page of the classic UI as Content Server writes it - reduced to what surrounds the result of a LiveReport. """
+    return ('<!DOCTYPE html>\n<HTML lang="en">\n<HEAD>\n<TITLE>' + title + '</TITLE>\n'
+            '<SCRIPT>var x = "<TR CLASS=\\"reportColumnHeader\\"><TH>&nbsp;no&nbsp;</TH></TR>"; function goReturn() { history.back(); }</SCRIPT>\n'
+            '<STYLE>.reportColumnHeader { color: red; }</STYLE>\n</HEAD>\n<BODY>\n'
+            '<TABLE CLASS="pageBody tightTable"><TR><TD>\n<TABLE CLASS="mastheadTable"><TR><TD STYLE="width: 100%;"></TD></TR></TABLE>\n'
+            '<h1 ID="page-title-text">LiveReport:&nbsp;' + title + '</h1>\n' + content +
+            '\n<footer role="contentinfo"><a href="/otcs/cs.exe?func=personal.settings&objAction=x">Accessibility</a></footer>\n</TD></TR></TABLE>\n</BODY>\n</HTML>')
+
+
+RETURN_ROW = ('<TR>\n<TD STYLE="height: 20px;" CLASS="tabForeground" COLSPAN="100">\n<INPUT CLASS="saveButton" TYPE="BUTTON" ONCLICK="goReturn();" VALUE="Return">\n\n</TD>\n</TR>\n'
+              '<TR CLASS="horizontalCellDivider">\n<TD CLASS="featuredItemBG" COLSPAN="100"><IMG HEIGHT="1" alt="" SRC="/img/spacer.gif" WIDTH="2" border="0"></TD>\n</TR>\n')
+
+# 26.2 and later: the header cells are <TH>
+LR_RESULT = lr_page('My LiveReport', '<TABLE style="border:0;border-collapse:separate;border-spacing:1px;">\n' + RETURN_ROW +
+    '<TR CLASS="reportColumnHeader">\n'
+    '<TH CLASS="cs-valign-bottom" tabindex="0" ALIGN="RIGHT">&nbsp;dataid&nbsp;</TH>\n'
+    '<TH CLASS="cs-valign-bottom" tabindex="0" ALIGN="LEFT">&nbsp;name&nbsp;</TH>\n'
+    '<TH CLASS="cs-valign-bottom" tabindex="0" ALIGN="CENTER">&nbsp;modified&nbsp;</TH>\n'
+    '<TH CLASS="cs-valign-bottom" tabindex="0" ALIGN="LEFT">&nbsp;name&nbsp;</TH>\n'
+    '</TR>\n'
+    '<TR BGCOLOR="#FFFFFF">\n<TD ALIGN="RIGHT" NOWRAP tabindex="0">&nbsp;2000&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP tabindex="0">&nbsp;M&uuml;ller &amp; Söhne &lt;b&gt;x&lt;/b&gt;&nbsp;</TD>\n'
+    '<TD ALIGN="CENTER" NOWRAP tabindex="0">&nbsp;12/04/2026&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP tabindex="0">&nbsp;?&nbsp;</TD>\n</TR>\n'
+    '<TR BGCOLOR="#EEEEEE">\n<TD ALIGN="RIGHT" NOWRAP tabindex="0">&nbsp;-17&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP tabindex="0">&nbsp; two  spaces &nbsp;</TD>\n'
+    '<TD ALIGN="CENTER" NOWRAP tabindex="0">&nbsp;?&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP tabindex="0">&nbsp;&nbsp;</TD>\n</TR>\n'
+    '</TABLE>')
+
+# up to 25.4: the header cells are <TD> - here with the notice of the record limit
+LR_RESULT_OLD = lr_page('Old LiveReport', '<TABLE  style="border:0;border-collapse:separate;border-spacing:1px;">\n'
+    '<TR>\n<TD STYLE="height: 20px;" CLASS="tabForeground">\n<INPUT CLASS="saveButton" TYPE="BUTTON" ONCLICK="goReturn();" VALUE="Return">\n</TD>\n'
+    '<TD STYLE="height: 20px;" CLASS="tabForeground" COLSPAN="100">\n&nbsp;Record limit of 2 was reached: results truncated.\n</TD>\n</TR>\n'
+    '<TR CLASS="horizontalCellDivider">\n<TD CLASS="featuredItemBG" COLSPAN="100"><IMG HEIGHT="1" alt="" SRC="/img/spacer.gif" WIDTH="2" border="0"></TD>\n</TR>\n'
+    '<TR CLASS="reportColumnHeader">\n<TD CLASS="cs-valign-bottom" ALIGN="RIGHT">&nbsp;ID&nbsp;</TD>\n<TD CLASS="cs-valign-bottom" ALIGN="LEFT">&nbsp;Name&nbsp;</TD>\n</TR>\n'
+    '<TR BGCOLOR="#FFFFFF">\n<TD ALIGN="RIGHT" NOWRAP>&nbsp;1&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP>&nbsp;one&nbsp;</TD>\n</TR>\n'
+    '<TR BGCOLOR="#FFFFFF">\n<TD ALIGN="RIGHT" NOWRAP>&nbsp;2&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP>&nbsp;two&nbsp;</TD>\n</TR>\n'
+    '</TABLE>')
+
+LR_NO_ROWS = lr_page('Empty LiveReport', '<TR>\n<TD STYLE="height: 20px;" CLASS="tabForeground" COLSPAN="100">\n'
+    '<INPUT CLASS="saveButton" TYPE="BUTTON" ONCLICK="goReturn();" VALUE="Return">\n&nbsp;No results found\n</TD>\n</TR>')
+
+LR_PROMPTS = lr_page('LiveReport with inputs', '<FORM NAME="ReportPrompts" ACTION="/otcs/cs.exe">\n<INPUT TYPE="hidden" NAME="func" VALUE="ll">\n'
+    '<INPUT TYPE="hidden" NAME="objId" VALUE="5003">\n<INPUT TYPE="hidden" NAME="objAction" VALUE="runReport">\n<INPUT TYPE="hidden" NAME="nextURL" VALUE="">\n<TABLE>\n'
+    '<TR>\n<TD CLASS="label nowrap">&nbsp;Subtype</TD>\n<TD COLSPAN="5"><INPUT CLASS="valueEditable" TYPE="text" SIZE="40" NAME="inputLabel1" VALUE="" MAXLENGTH="255"></TD>\n</TR>\n'
+    '<TR>\n<TD CLASS="label nowrap">&nbsp;Max ID</TD>\n<TD COLSPAN="5"><INPUT CLASS="valueEditable" TYPE="text" SIZE="40" NAME="maxid" VALUE="" MAXLENGTH="255"></TD>\n</TR>\n'
+    '</TABLE>\n<INPUT CLASS="saveButton" type="submit" value="Update">\n</FORM>')
+
+LR_ERROR = ('<!DOCTYPE html>\n<HTML>\n<HEAD><TITLE>Error</TITLE></HEAD>\n<BODY>\n<main tabindex="0">\n<div class="cs-form-container cs-form-message-container">\n<div>\n'
+            '<div class="cs-form-line-text cs-form-message cs-form-message-error" title="Error" id="errMsg" >\n<p>\nError: Error processing request.\n</p>\n'
+            '<p>\nError executing query. Refer to the Content Server logs for more detail.\n</p>\n<p>\nRequest ID: 6a5df131\n</p>\n</div>\n</div>\n</div>\n</MAIN>\n</BODY>\n</HTML>')
+
+LR_OTHER_DISPLAY = lr_page('Bar chart', '<TABLE class="basicTable" WIDTH="100%" ID="report-run">\n<TR CLASS="browseListHeader"><TD>Type</TD><TD>Name</TD></TR>\n</TABLE>')
+
+
 class Stub:
     """ The local server and what it has received. """
 
@@ -46,11 +99,13 @@ class Stub:
             def log_message(self, *args):
                 pass
 
-            def _send(self, status, body, content_type='application/json'):
-                data = body if isinstance(body, bytes) else json.dumps(body).encode('utf-8')
+            def _send(self, status, body, content_type='application/json', headers=None):
+                data = body if isinstance(body, bytes) else (body.encode('utf-8') if isinstance(body, str) else json.dumps(body).encode('utf-8'))
                 self.send_response(status)
                 self.send_header('Content-Type', content_type)
                 self.send_header('Content-Length', str(len(data)))
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
                 self.end_headers()
                 try:
                     self.wfile.write(data)
@@ -64,6 +119,30 @@ class Stub:
                 query = urllib.parse.parse_qs(url.query)
                 stub.requests.append({'method': method, 'path': url.path, 'query': query, 'headers': dict(self.headers.items()), 'body': body})
                 path = url.path
+                if query.get('func') == ['ll']:                                   # the classic UI: only the CGI itself answers, with the cookie LLCookie
+                    if not path.endswith('/otcs/cs.exe'):
+                        return self._send(404, {'statusCode': 404, 'message': 'Resource not found'})
+                    if self.headers.get('Cookie') != f'LLCookie={OTCS_TICKET}':
+                        return self._send(302, '<html>redirect</html>', 'text/html', {'Location': f'{stub.base}/otdsws/login?RFA=1%3Ahttp'})
+                    html_type = 'text/html;charset=UTF-8'
+                    node = (query.get('objId') or [''])[0]
+                    if node == '5001':
+                        return self._send(200, LR_RESULT, html_type)
+                    if node == '5002':
+                        return self._send(200, LR_RESULT_OLD, html_type)
+                    if node == '5003':
+                        if 'inputLabel1' in query and 'maxid' in query:
+                            return self._send(200, LR_RESULT_OLD, html_type)
+                        return self._send(200, LR_PROMPTS, html_type)
+                    if node == '5004':
+                        return self._send(200, LR_NO_ROWS, html_type)
+                    if node == '5006':
+                        return self._send(200, LR_OTHER_DISPLAY, html_type)
+                    return self._send(200, LR_ERROR, html_type)
+                if path.endswith('/api/v1/auth') and method == 'GET':            # a session of OTDS: Content Server returns its OTCSTicket in the header
+                    if self.headers.get('OTDSTicket') == OTDS_TICKET or self.headers.get('Authorization') == f'Bearer {BEARER_TOKEN}':
+                        return self._send(200, {'data': {'name': USER}}, headers={'OTCSTicket': OTCS_TICKET})
+                    return self._send(401, {'error': 'Authentication Required.'})
                 if path.endswith('/v1/auth') and method == 'POST':             # behind a gateway the path has no api/
                     form = urllib.parse.parse_qs(body)
                     if form.get('username') == [USER] and form.get('password') == [PASSWORD]:
@@ -471,6 +550,116 @@ class TestSubnodes(Base):
         api = self.login()
         result = api.subnodes_get(self.stub.cs, 2001, ['id'], False, False, False, 1)
         self.assertEqual(result, {'results': [], 'page_total': 0, 'total_count': 0, 'page': 1, 'limit': 200})
+
+
+class TestLiveReport(Base):
+
+    def test_result_is_returned_like_an_endpoint(self):
+        result = self.login().livereport_run(self.stub.cs, 5001)
+        self.assertEqual(result['node_id'], 5001)
+        self.assertEqual(result['title'], 'My LiveReport')
+        self.assertEqual(result['columns'], ['dataid', 'name', 'modified', 'name_2'])
+        self.assertEqual(result['data'], [
+            {'dataid': 2000, 'name': 'Müller & Söhne <b>x</b>', 'modified': '12/04/2026', 'name_2': '?'},
+            {'dataid': -17, 'name': ' two  spaces ', 'modified': None, 'name_2': ''}])
+        self.assertEqual((result['count'], result['truncated'], result['message']), (2, False, ''))
+        json.dumps(result)
+
+    def test_call_uses_the_classic_url_with_the_cookie_and_without_nexturl(self):
+        self.login().livereport_run(self.stub.cs + '/', 5001)
+        request = self.stub.last('/otcs/cs.exe')
+        self.assertEqual(request['path'], '/otcs/cs.exe')
+        self.assertEqual(request['query'], {'func': ['ll'], 'objId': ['5001'], 'objAction': ['RunReport']})
+        self.assertEqual(request['headers'].get('Cookie'), f'LLCookie={OTCS_TICKET}')
+        self.assertNotIn('nexturl', [name.lower() for name in request['query']])
+
+    def test_page_of_older_versions_and_the_record_limit(self):
+        result = self.login().livereport_run(self.stub.cs, 5002)
+        self.assertEqual(result['columns'], ['ID', 'Name'])
+        self.assertEqual(result['data'], [{'ID': 1, 'Name': 'one'}, {'ID': 2, 'Name': 'two'}])
+        self.assertTrue(result['truncated'])
+        self.assertEqual(result['message'], 'Record limit of 2 was reached: results truncated.')
+
+    def test_inputs_by_name_and_by_position(self):
+        api = self.login()
+        api.livereport_run(self.stub.cs, 5003, {'inputLabel1': 144, 'maxid': 'a b&c'})
+        self.assertEqual(self.stub.last('/otcs/cs.exe')['query'], {'func': ['ll'], 'objId': ['5003'], 'objAction': ['RunReport'], 'inputLabel1': ['144'], 'maxid': ['a b&c']})
+        with self.assertRaises(xecm.CSRestAPIException) as raised:
+            api.livereport_run(self.stub.cs, 5003, [144, 3000])                     # the second input has its own name in this LiveReport
+        self.assertEqual(self.stub.last('/otcs/cs.exe')['query']['inputLabel2'], ['3000'])
+        self.assertIn('inputLabel1 (Subtype), maxid (Max ID)', str(raised.exception))
+
+    def test_missing_inputs_are_named(self):
+        with self.assertRaises(xecm.CSRestAPIException) as raised:
+            self.login().livereport_run(self.stub.cs, 5003)
+        self.assertIn('needs input values - inputLabel1 (Subtype), maxid (Max ID)', str(raised.exception))
+        self.assertNotIsInstance(raised.exception, xecm.LoginTimeoutException)
+        self.assertEqual(raised.exception.status_code, 200)
+
+    def test_no_rows(self):
+        result = self.login().livereport_run(self.stub.cs, 5004)
+        self.assertEqual((result['columns'], result['data'], result['count'], result['truncated']), ([], [], 0, False))
+        self.assertEqual(result['message'], 'No results found')
+
+    def test_error_page_of_content_server_is_an_exception_with_its_message(self):
+        with self.assertRaises(xecm.CSRestAPIException) as raised:
+            self.login().livereport_run(self.stub.cs, 5005)
+        self.assertIn('Error executing query. Refer to the Content Server logs for more detail.', str(raised.exception))
+        self.assertEqual(raised.exception.status_code, 200)
+        self.assertTrue(raised.exception.url.endswith('/otcs/cs.exe'))
+
+    def test_other_display_type_is_named(self):
+        with self.assertRaises(xecm.CSRestAPIException) as raised:
+            self.login().livereport_run(self.stub.cs, 5006)
+        self.assertIn('Auto LiveReport', str(raised.exception))
+
+    def test_ticket_which_is_not_accepted_is_a_login_timeout(self):
+        api = xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, self.stub.cs, '', '', True, None, ticket='expired-ticket')
+        with self.assertRaises(xecm.LoginTimeoutException) as raised:
+            api.livereport_run(self.stub.cs, 5001)
+        self.assertEqual(raised.exception.status_code, 302)
+
+    def test_login_with_otds_ticket_fetches_the_otcs_ticket_first(self):
+        api = xecm.CSRestAPI(xecm.LoginType.OTDS_TICKET, self.stub.base, USER, PASSWORD, True, None)
+        result = api.livereport_run(self.stub.cs, 5001)
+        self.assertEqual(result['count'], 2)
+        self.assertEqual(self.stub.last('/api/v1/auth')['headers'].get('OTDSTicket'), OTDS_TICKET)
+        self.assertEqual(self.stub.last('/otcs/cs.exe')['headers'].get('Cookie'), f'LLCookie={OTCS_TICKET}')
+
+    def test_behind_a_gateway_the_error_explains_the_classic_url(self):
+        api = xecm.CSRestAPI(xecm.LoginType.APIM_OTCS_TICKET, self.stub.cs, '', '', True, None, f'{self.stub.base}/gateway/token',
+                             'client_credentials', APIM_CLIENT_ID, APIM_CLIENT_SECRET, 'api://unit/.default', ticket=OTCS_TICKET)
+        with self.assertRaises(xecm.CSRestAPIException) as raised:
+            api.livereport_run(f'{self.stub.base}/gateway/cs', 5001)
+        message = str(raised.exception)
+        self.assertEqual(raised.exception.status_code, 404)
+        self.assertIn('classic URL', message)
+        self.assertIn('API gateway', message)
+        self.assertIn('not with the REST API path', message)
+        self.assertEqual(self.stub.last('/gateway/cs')['headers'].get('Authorization'), f'Bearer {APIM_TOKEN}')
+
+    def test_wrong_base_url_explains_the_classic_url(self):
+        with self.assertRaises(xecm.CSRestAPIException) as raised:
+            self.login().livereport_run(f'{self.stub.base}/somewhere', 5001)
+        self.assertIn('classic URL', str(raised.exception))
+        self.assertNotIn('API gateway', str(raised.exception))
+
+    def test_inputs_must_be_a_dict_or_a_list(self):
+        with self.assertRaises(xecm.CSRestAPIException):
+            self.login().livereport_run(self.stub.cs, 5001, 'inputLabel1=1')
+
+    def test_no_secret_in_the_log(self):
+        stream = io.StringIO()
+        logger = logging.getLogger('xecm-unit-livereport')
+        logger.handlers = [logging.StreamHandler(stream)]
+        logger.setLevel(logging.DEBUG)
+        logger.propagate = False
+        api = xecm.CSRestAPI(xecm.LoginType.OTDS_TICKET, self.stub.base, USER, PASSWORD, True, logger)
+        api.livereport_run(self.stub.cs, 5001)
+        text = stream.getvalue()
+        self.assertIn('livereport_run() finished', text)
+        for secret in (OTCS_TICKET, OTDS_TICKET, PASSWORD):
+            self.assertNotIn(secret, text)
 
 
 class TestUserAgent(Base):

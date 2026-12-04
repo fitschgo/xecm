@@ -5,6 +5,7 @@ __maintainer__ = "Philipp Egger"
 __email__ = "philipp.egger@handel-it.com"
 
 import base64
+import html
 import logging
 import requests
 import enum
@@ -119,6 +120,138 @@ class _MaskedLogger:
 
     def __getattr__(self, name: str):
         return getattr(self.__target, name)
+
+def _livereport_cell_text(fragment: str) -> str:
+    """Get the text of a table cell of the LiveReport page: without tags, without the padding (&nbsp;) and with decoded entities.
+
+    Args:
+        fragment (str):
+            The HTML between <TD ...> and </TD>.
+
+    Returns:
+        str: the text of the cell
+
+    """
+    text = re.sub(r'(?i)<br\s*/?>', '\n', fragment)
+    text = re.sub(r'(?s)<[^>]+>', '', text).strip(' \t\r\n')
+    # Content Server pads every value with one &nbsp; on both sides
+    if text[:6].lower() == '&nbsp;':
+        text = text[6:]
+    if text[-6:].lower() == '&nbsp;':
+        text = text[:-6]
+    return html.unescape(text)
+
+def _livereport_plain_text(fragment: str) -> str:
+    """Get the readable text of an HTML fragment of the LiveReport page - on one line.
+
+    Args:
+        fragment (str):
+            The HTML fragment.
+
+    Returns:
+        str: the text
+
+    """
+    text = re.sub(r'(?s)<[^>]+>', ' ', fragment)
+    text = html.unescape(text).replace('\xa0', ' ')
+    return re.sub(r'\s+', ' ', text).strip()
+
+def _livereport_parse(page: str) -> dict:
+    """Read the result page of a LiveReport (classic UI, display type 'Auto LiveReport').
+
+    Args:
+        page (str):
+            The HTML page returned by <cs>?func=ll&objId=<id>&objAction=RunReport
+
+    Returns:
+        dict: {'kind': 'result', 'title': str, 'columns': list, 'data': list, 'count': int, 'truncated': bool, 'message': str} or
+              {'kind': 'error', 'message': str} - Content Server answered with its error page or
+              {'kind': 'inputs', 'inputs': [{'name': str, 'prompt': str}, ...]} - the LiveReport asks for input values or
+              {'kind': 'login'} - the login page or
+              {'kind': 'unknown', 'title': str} - no result table, i.e. another display type than 'Auto LiveReport'
+
+    """
+    body = re.sub(r'(?is)<(script|style)\b.*?</\1\s*>', '', page)
+    m = re.search(r'(?is)<title[^>]*>(.*?)</title>', page)
+    title = _livereport_plain_text(m.group(1)) if m else ''
+
+    # error page of Content Server: HTTP 200, the message is in the element with the id errMsg
+    m = re.search(r'(?is)<div[^>]*\bid="errMsg"[^>]*>(.*?)</div>', body)
+    if m:
+        parts = [_livereport_plain_text(x) for x in re.findall(r'(?is)<p[^>]*>(.*?)</p>', m.group(1))]
+        parts = [x for x in parts if x]
+        return {'kind': 'error', 'message': ' '.join(parts) if parts else _livereport_plain_text(m.group(1))}
+
+    header = re.search(r'(?is)<tr[^>]*\bclass="reportColumnHeader"[^>]*>(.*?)</tr>', body)
+    if header:
+        # header cells are <TH> since 26.2 and <TD> before
+        columns = [_livereport_cell_text(x) for x in re.findall(r'(?is)<t[hd]\b[^>]*>(.*?)</t[hd]\s*>', header.group(1))]
+
+        # unique keys for the rows: a second column with the same name gets the suffix _2
+        keys = []
+        for column in columns:
+            key = column
+            n = 1
+            while key in keys:
+                n += 1
+                key = f'{column}_{n}'
+            keys.append(key)
+
+        end = re.search(r'(?i)</table\s*>', body[header.end():])
+        rows_html = body[header.end(): header.end() + end.start()] if end else body[header.end():]
+
+        data = []
+        for row in re.findall(r'(?is)<tr\b[^>]*\bbgcolor=[^>]*>(.*?)</tr\s*>', rows_html):
+            values = []
+            for attributes, cell in re.findall(r'(?is)<td\b([^>]*)>(.*?)</td\s*>', row):
+                value = _livereport_cell_text(cell)
+                align = re.search(r'(?i)\balign="?([a-z]+)', attributes)
+                align = align.group(1).upper() if align else ''
+                if align == 'RIGHT' and re.fullmatch(r'-?\d+', value):
+                    # Content Server aligns integer values to the right
+                    value = int(value)
+                elif align == 'CENTER' and value == '?':
+                    # a value which is not defined (NULL) is shown as ? and centered - a string is aligned to the left
+                    value = None
+                values.append(value)
+            record = {}
+            for i, key in enumerate(keys):
+                record[key] = values[i] if i < len(values) else None
+            data.append(record)
+
+        # the notice in front of the header - i.e. 'Record limit of 100 was reached: results truncated.'
+        message = ''
+        table_start = max(body.lower().rfind('<table', 0, header.start()), 0)
+        for cell in re.findall(r'(?is)<td\b[^>]*\bclass="tabForeground"[^>]*>(.*?)</td\s*>', body[table_start:header.start()]):
+            text = _livereport_plain_text(cell)
+            if text:
+                message = text
+        return {'kind': 'result', 'title': title, 'columns': keys, 'data': data, 'count': len(data), 'truncated': message != '', 'message': message}
+
+    # the LiveReport asks for its input values
+    m = re.search(r'(?is)<form[^>]*\bname="ReportPrompts"[^>]*>(.*?)</form\s*>', body)
+    if m:
+        inputs = []
+        for row in re.findall(r'(?is)<tr\b[^>]*>(.*?)</tr\s*>', m.group(1)):
+            name = re.search(r'(?is)<(?:input|select|textarea)\b[^>]*\bname="([^"]+)"', row)
+            if not name:
+                continue
+            prompt = re.search(r'(?is)<td[^>]*\bclass="label[^"]*"[^>]*>(.*?)</td\s*>', row)
+            inputs.append({'name': name.group(1), 'prompt': _livereport_plain_text(prompt.group(1)) if prompt else ''})
+        if not inputs:
+            for name in re.findall(r'(?is)<input\b(?![^>]*\btype="hidden")[^>]*\bname="([^"]+)"', m.group(1)):
+                inputs.append({'name': name, 'prompt': ''})
+        return {'kind': 'inputs', 'inputs': inputs}
+
+    # no rows: the button 'Return' followed by the notice - i.e. 'No results found'
+    for cell in re.findall(r'(?is)<td\b[^>]*\bclass="tabForeground"[^>]*>(.*?)</td\s*>', body):
+        if 'goreturn' in cell.lower():
+            return {'kind': 'result', 'title': title, 'columns': [], 'data': [], 'count': 0, 'truncated': False, 'message': _livereport_plain_text(cell)}
+
+    if re.search(r'(?i)name="?LoginForm|otdsws/login|func=ll\.login|name="?otds_username', body):
+        return {'kind': 'login'}
+
+    return {'kind': 'unknown', 'title': title}
 
 class CSRestAPI:
     """ Do Login and get OTCSTicket, OTDSTicket or Bearer Token """
@@ -4723,6 +4856,139 @@ class CSRestAPI:
             self.__logger.debug(f'webreport_nodeid_call() finished: {retval}')
 
         return retval
+
+    def __otcs_ticket_for_classic_ui(self, base_url_cs: str) -> str:
+        """Get the OTCSTicket for a call of the classic UI. The classic UI accepts the OTCSTicket as cookie LLCookie only.
+
+        Args:
+            base_url_cs (str):
+                The URL to be called. I.e. http://content-server/otcs/cs.exe
+
+        Returns:
+            str: the OTCSTicket
+
+        """
+        if self.__login_type == LoginType.OTCS_TICKET or self.__login_type == LoginType.APIM_OTCS_TICKET:
+            return self.__ticket
+
+        # login with OTDSTicket or Bearer Token: Content Server returns the OTCSTicket of the session in the header of every REST API response
+        base_url = self.__check_url(base_url_cs)
+        url = urllib.parse.urljoin(base_url, 'api/v1/auth')
+        req_headers = {'User-Agent': self.__useragent, 'Content-Type': 'application/json'}
+        self.__add_auth_headers(req_headers)
+        r = requests.get(url=url, headers=req_headers, verify=self.__verify_ssl, timeout=self.__timeout)
+        if self.__logger:
+            self.__pretty_print_GET(r.request)
+
+        otcs_ticket = r.headers.get('OTCSTicket', '') if r.ok else ''
+        if otcs_ticket:
+            self.__remember_secret(otcs_ticket)
+            return otcs_ticket
+
+        if r.status_code == 401:
+            raise LoginTimeoutException(f'Error in livereport_run() -> {url}: {r.status_code} {r.text}', r.status_code, r.text, url)
+        raise CSRestAPIException(f'Error in livereport_run() -> {url}: {r.status_code} - Content Server did not return an OTCSTicket in the response header. It is needed to call the classic URL of the LiveReport.', r.status_code, r.text, url)
+
+    def livereport_run(self, base_url_cs: str, node_id: int, inputs = None) -> dict:
+        """ Run a LiveReport and return its result - as if there was a REST API endpoint for it.
+
+        Content Server has no REST API endpoint to run a LiveReport. This function calls the classic URL
+        <base_url_cs>?func=ll&objId=<node_id>&objAction=RunReport and reads the result table of the returned page.
+        - The call does not use the REST API path (.../api/...). Behind an API gateway (i.e. Azure APIM) the classic URL is normally not published: the function raises a CSRestAPIException which says so.
+        - Only LiveReports with the display type 'Auto LiveReport' (table) can be read.
+        - Content Server limits the number of rows (Record Limit of the LiveReport): see 'truncated' in the result.
+        - The LiveReport is executed: if its SQL statement changes data, the data is changed.
+
+        Args:
+            base_url_cs (str):
+                The URL to be called. I.e. http://content-server/otcs/cs.exe
+
+            node_id (int):
+                The NodeID of the LiveReport.
+
+            inputs (dict or list, optional):
+                The input values of the LiveReport. As dict by parameter name, I.e. { "inputLabel1": "0", "inputLabel2": "3000" } - a parameter which has its own name in the LiveReport (URL parameter) is passed with this name.
+                As list in the order of the inputs, I.e. [ "0", "3000" ] -> inputLabel1, inputLabel2.
+
+        Returns:
+            dict: the result of the LiveReport. I.e. {'node_id': 195085, 'title': 'My LiveReport', 'columns': ['dataid', 'name'], 'data': [{'dataid': 2000, 'name': 'Enterprise'}], 'count': 1, 'truncated': False, 'message': ''}
+            'data' has one dict per row. Integer columns are returned as int, NULL as None and everything else as str (as shown by Content Server, i.e. dates in the format of the user). A second column with the same name gets the suffix _2.
+            'truncated' is True if the Record Limit of the LiveReport was reached - 'message' contains the notice of Content Server.
+
+        """
+        if self.__logger:
+            self.__logger.debug(f'livereport_run() start: {locals()}')
+
+        # the classic URL: the CGI itself without a trailing slash
+        url = base_url_cs.rstrip('/') if base_url_cs else ''
+        classic_hint = ('LiveReports are run with the classic URL of Content Server (<cs>?func=ll&objId=<id>&objAction=RunReport) - not with the REST API path (.../api/...). '
+                        'Check that this URL is reachable with the given base URL.')
+        if self.__apim_enabled:
+            classic_hint += ' The login type APIM_OTCS_TICKET calls an API gateway: a gateway normally publishes the REST API paths only, so a LiveReport cannot be run through it. Call Content Server directly or use a WebReport (webreport_nodeid_call) which has the LiveReport as data source.'
+
+        # no nexturl: RunReport does not need it and a value like / is rejected with 'Invalid nextURL' if the check of the nextURL is enabled
+        params = {'func': 'll', 'objId': node_id, 'objAction': 'RunReport'}
+        if isinstance(inputs, dict):
+            for key, value in inputs.items():
+                params[str(key)] = '' if value is None else str(value)
+        elif isinstance(inputs, (list, tuple)):
+            for i, value in enumerate(inputs):
+                params[f'inputLabel{i + 1}'] = '' if value is None else str(value)
+        elif inputs is not None:
+            raise CSRestAPIException(f'Error in livereport_run(): inputs must be a dict or a list - got {type(inputs).__name__}.', None, None, url)
+
+        otcs_ticket = self.__otcs_ticket_for_classic_ui(base_url_cs)
+        req_headers = {'User-Agent': self.__useragent, 'Cookie': f'LLCookie={otcs_ticket}'}
+        if self.__apim_enabled:
+            req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
+
+        r = requests.get(url=url, headers=req_headers, params=params, verify=self.__verify_ssl, timeout=self.__timeout, allow_redirects=False)
+
+        if self.__logger:
+            self.__pretty_print_GET(r.request)
+            self.__logger.debug(f'-----------RESPONSE-----------\r\n{r.status_code} {r.text}')
+
+        error_message = ''
+        login_timeout = False
+        if r.status_code in (301, 302, 303, 307, 308):
+            location = r.headers.get('Location', '')
+            if re.search(r'(?i)otdsws/login|func=ll\.login|func=otdsintegration', location):
+                login_timeout = True
+                error_message = f'Error in livereport_run() -> {url}: {r.status_code} - Content Server redirects to the login page: the ticket is not valid anymore or it is not accepted.'
+            else:
+                error_message = f'Error in livereport_run() -> {url}: {r.status_code} - unexpected redirect to {location}. {classic_hint}'
+        elif r.status_code == 401:
+            login_timeout = True
+            error_message = f'Error in livereport_run() -> {url}: {r.status_code} {r.text}' + (f' {classic_hint}' if self.__apim_enabled else '')
+        elif not r.ok:
+            error_message = f'Error in livereport_run() -> {url}: {r.status_code} - the classic URL did not answer with the LiveReport. {classic_hint}'
+        else:
+            parsed = _livereport_parse(r.text)
+            if parsed['kind'] == 'result':
+                retval = {'node_id': node_id, 'title': parsed['title'], 'columns': parsed['columns'], 'data': parsed['data'], 'count': parsed['count'], 'truncated': parsed['truncated'], 'message': parsed['message']}
+                if self.__logger:
+                    self.__logger.debug(f'livereport_run() finished: {retval}')
+                return retval
+            elif parsed['kind'] == 'error':
+                error_message = f'Error in livereport_run() -> {url}: Content Server answered with an error - {parsed["message"]}'
+            elif parsed['kind'] == 'inputs':
+                names = ', '.join([f'{x["name"]} ({x["prompt"]})' if x['prompt'] else x['name'] for x in parsed['inputs']])
+                error_message = f'Error in livereport_run() -> {url}: the LiveReport needs input values - {names}. Pass all of them with the parameter inputs.'
+            elif parsed['kind'] == 'login':
+                login_timeout = True
+                error_message = f'Error in livereport_run() -> {url}: Content Server answered with the login page: the ticket is not valid anymore or it is not accepted.'
+            else:
+                title = parsed.get('title', '')
+                if 'html' in r.headers.get('Content-Type', '').lower() and 'objAction' in r.text:
+                    error_message = f'Error in livereport_run() -> {url}: the page "{title}" has no result table. Only LiveReports with the display type "Auto LiveReport" can be read - change the display type of the LiveReport or use a WebReport (webreport_nodeid_call) which has the LiveReport as data source.'
+                else:
+                    error_message = f'Error in livereport_run() -> {url}: the answer is not a page of Content Server. {classic_hint}'
+
+        if self.__logger:
+            self.__logger.error(error_message)
+        if login_timeout:
+            raise LoginTimeoutException(error_message, r.status_code, r.text, url)
+        raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
     def workflows_document_get_available(self, base_url_cs: str, parent_id: int, document_id: int) -> list:
         """ Get available Document Workflows

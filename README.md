@@ -5,7 +5,7 @@ The API documentation is available on [OpenText Developer](https://developer.ope
 A detailed documentation of this package is available [on GitHub](https://github.com/fitschgo/xecm).
 Our Homepage is: [xECM SuccessFactors Knowledge](https://www.xecm-successfactors.com/xecm-knowledge.html)
 
-Version 26.4 is tested against Content Server 25.4 and 26.4 - see [What is new in 26.4.1](#what-is-new-in-2641), [What is new in 26.4](#what-is-new-in-264) and [Obsolete REST API endpoints](#obsolete-rest-api-endpoints).
+Version 26.4 is tested against Content Server 25.4 and 26.4 - see [What is new in 26.4.2](#what-is-new-in-2642), [What is new in 26.4.1](#what-is-new-in-2641), [What is new in 26.4](#what-is-new-in-264) and [Obsolete REST API endpoints](#obsolete-rest-api-endpoints).
 
 # Quick start
 
@@ -531,6 +531,30 @@ The download functions `node_download_file()` and `node_download_bytes()` raise 
     res = csapi.webreport_nodeid_call(f'{cshost}/otcs/cs.exe', wr_id, {'p_name': 'name', 'p_desc': 'description'})
 ```
 
+## LiveReport Functions
+Content Server has no REST API endpoint to run a LiveReport. `livereport_run()` calls the classic URL `<cs>?func=ll&objId=<id>&objAction=RunReport` and returns the result table of the page - as if it was an endpoint.
+```python
+    # run a LiveReport without inputs
+    res = csapi.livereport_run(f'{cshost}/otcs/cs.exe', lr_id)
+    print(f"{res['title']}: {res['count']} rows, columns {res['columns']}")
+    for row in res['data']:
+        print(row)                 # i.e. {'dataid': 2000, 'name': 'Enterprise', 'modifydate': '12/04/2026'}
+    if res['truncated']:
+        print(res['message'])      # i.e. 'Record limit of 100 was reached: results truncated.'
+
+    # run a LiveReport with inputs - by position (inputLabel1, inputLabel2, ...)
+    res = csapi.livereport_run(f'{cshost}/otcs/cs.exe', lr_id, [144, 'Contract%'])
+
+    # ... or by name: an input which has its own parameter name in the LiveReport is passed with this name
+    res = csapi.livereport_run(f'{cshost}/otcs/cs.exe', lr_id, {'inputLabel1': 144, 'pattern': 'Contract%'})
+```
+- The result is `{'node_id': int, 'title': str, 'columns': list, 'data': list of dict, 'count': int, 'truncated': bool, 'message': str}`. Integer columns are returned as `int`, `NULL` as `None`, everything else as `str` - as Content Server shows it, i.e. dates in the format of the user. A second column with the same name gets the suffix `_2`.
+- Only LiveReports with the display type **Auto LiveReport** can be read. The number of rows is limited by the **Record Limit** of the LiveReport (`truncated`).
+- The LiveReport is executed: if its SQL statement changes data, the data is changed.
+- A `CSRestAPIException` is raised if Content Server answers with its error page (SQL error, no permission, unknown node), if input values are missing (the message names them) or if the page has no result table. A ticket which is not accepted raises a `LoginTimeoutException`.
+- The call does **not** use the REST API path (`.../api/...`). Behind an API gateway (`LoginType.APIM_OTCS_TICKET`, i.e. Azure APIM) the classic URL is normally not published: the exception says so. Use a WebReport with the LiveReport as data source in this case (`webreport_nodeid_call()`).
+- With a login by OTDSTicket or Bearer Token the function fetches the OTCSTicket of the session first (`GET api/v1/auth`): the classic URL accepts it as cookie `LLCookie` only.
+
 ## Server Information Functions
 ```python
     # ping Content Server
@@ -563,11 +587,17 @@ The download functions `node_download_file()` and `node_download_bytes()` raise 
 
     # PUT API Call
     params = {'body': json.dumps(category)}
-    res = self.call_put(f'{cshost}/otcs/cs.exe/api/v2/nodes/{node_id}/categories/{category_id}', params)
+    res = csapi.call_put(f'{cshost}/otcs/cs.exe/api/v2/nodes/{node_id}/categories/{category_id}', params)
 
     # DELETE API Call
-    res = self.call_delete(f'{cshost}/otcs/cs.exe/api/v2/nodes/{node_id}/categories/{category_id}')
+    res = csapi.call_delete(f'{cshost}/otcs/cs.exe/api/v2/nodes/{node_id}/categories/{category_id}')
 ```
+
+# What is new in 26.4.2
+
+- New function `livereport_run()`: runs a LiveReport and returns its result (columns, rows, record limit notice) - see [LiveReport Functions](#livereport-functions). Content Server has no REST API endpoint for it: the function calls the classic URL and explains in its exception if this URL is not reachable, i.e. behind an API gateway.
+- README: the examples of `call_put()` and `call_delete()` used `self` instead of `csapi`.
+- All existing calls keep working.
 
 # What is new in 26.4.1
 
