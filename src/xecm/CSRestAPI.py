@@ -11,6 +11,7 @@ import enum
 import urllib.parse
 import json
 import os
+import warnings
 from datetime import datetime
 
 class LoginTimeoutException(Exception):
@@ -446,6 +447,25 @@ class CSRestAPI:
                 retval += '/'
         return retval
 
+    def __obsolete(self, function_name: str, hint: str) -> None:
+        """Flag the usage of a function whose REST API endpoint is obsolete. The function is kept for older Content Server versions.
+
+        Args:
+            function_name (str):
+                The name of the called function.
+
+            hint (str):
+                What to use instead.
+
+        Returns:
+            None
+
+        """
+        message = f'{function_name}() uses an obsolete REST API endpoint. {hint}'
+        if self.__logger:
+            self.__logger.warning(message)
+        warnings.warn(message, DeprecationWarning, stacklevel=3)
+
     def ping(self, base_url_cs: str) -> dict:
         """Ping Content Server API with GET method.
 
@@ -495,15 +515,18 @@ class CSRestAPI:
 
         return retval
 
-    def call_get(self, api_url: str, params: dict) -> str:
+    def call_get(self, api_url: str, params: dict = None, headers: dict = None) -> str:
         """Generic Call Content Server API with GET method.
 
         Args:
             api_url (str):
                 The URL to be called. I.e. http://content-server/otcs/cs.exe
 
-            params (dict):
+            params (dict, optional):
                 URL parameters as dictionary. I.e. { 'id': node_id } -> ?id=<node_id>
+
+            headers (dict, optional):
+                Additional HTTP headers. I.e. { 'Referer': 'http://content-server/otcs/cs.exe/app' }
 
         Returns:
             str: JSON result of API call
@@ -538,6 +561,9 @@ class CSRestAPI:
             raise Exception('LoginType not supported.')
 
         req_headers[auth_header] = auth_ticket
+
+        if headers:
+            req_headers.update(headers)
 
         r = requests.get(url=api_url, headers=req_headers, params=params, verify=self.__verify_ssl)
 
@@ -2462,12 +2488,14 @@ class CSRestAPI:
 
         params = {}
 
-        res = self.call_get(url, params)
+        # CS 26.2 and later read the Referer header to build the form of the bot 'createdocument' - without it the response is empty
+        res = self.call_get(url, params, {'Referer': urllib.parse.urljoin(base_url, 'app')})
 
-        jres = json.loads(res)
+        if res:
+            jres = json.loads(res)
 
-        if jres and jres.get('results', {}) and jres['results'].get('forms', []):
-            retval = jres['results'].get('forms', [])
+            if jres and jres.get('results', {}) and jres['results'].get('forms', []):
+                retval = jres['results'].get('forms', [])
 
         if self.__logger:
             self.__logger.debug(f'smartdoctype_rule_detail_get() finished: {retval}')
@@ -2556,7 +2584,7 @@ class CSRestAPI:
 
         return retval
 
-    def smartdoctype_rule_context_save(self, base_url_cs: str, rule_id: int, based_on_category_id: int, location_id: int) -> dict:
+    def smartdoctype_rule_context_save(self, base_url_cs: str, rule_id: int, based_on_category_id: int, location_id: int, bot_action: str = 'update', additional_category_ids: list = None) -> dict:
         """ Add/update the Set Context tab for a Smart Document Type Rule
 
         Args:
@@ -2572,6 +2600,12 @@ class CSRestAPI:
             location_id (int):
                 The Target Location ID in the workspace template.
 
+            bot_action (str, optional):
+                The action: use 'add' to create the tab or 'update' to update the values. Default is 'update' - the tab is created together with the rule.
+
+            additional_category_ids (list, optional):
+                Further Category IDs for the document metadata. Used by CS 26.4 and later - older versions ignore it.
+
         Returns:
             dict: the result of the action. I.e. {'ok': True, 'statusCode': 200, 'updatedAttributeIds': [2], 'updatedAttributeNames': ['Date of Origin']}
 
@@ -2585,7 +2619,9 @@ class CSRestAPI:
             apiendpoint = f'v2/smartdocumenttypes/rules/{rule_id}/bots/context'
         url = urllib.parse.urljoin(base_url, apiendpoint)
 
-        data = {'location': location_id, 'based_on_category': str(based_on_category_id), 'rule_expression': {'expressionText': '', 'expressionData': [], 'expressionDataKey': ''}, 'mimetype': [''], 'bot_action': 'update'}
+        # 'additional_categories' is a required parameter in CS 26.4 and later
+        additional_categories = [str(cat_id) for cat_id in additional_category_ids] if additional_category_ids else ['']
+        data = {'location': location_id, 'based_on_category': str(based_on_category_id), 'additional_categories': additional_categories, 'rule_expression': {'expressionText': '', 'expressionData': [], 'expressionDataKey': ''}, 'mimetype': [''], 'bot_action': bot_action}
         params = {'body': json.dumps(data)}
 
         res = self.call_put(url, params)
@@ -2676,7 +2712,7 @@ class CSRestAPI:
 
         return retval
 
-    def smartdoctype_rule_documentexpiration_save(self, base_url_cs: str, rule_id: int, validity_required: bool, based_on_attribute: int, num_years: int, num_months: int, bot_action: str) -> dict:
+    def smartdoctype_rule_documentexpiration_save(self, base_url_cs: str, rule_id: int, validity_required: bool, based_on_attribute: int, num_years: int, num_months: int, bot_action: str, expiration_attribute: int = 0) -> dict:
         """ Add/update the Check Document Expiration tab for a Smart Document Type Rule
 
         Args:
@@ -2701,6 +2737,9 @@ class CSRestAPI:
             bot_action (str):
                 The action: use 'add' to create the tab or 'update' to update the values.
 
+            expiration_attribute (int, optional):
+                Attribute Number which receives the calculated expiration date. I.e. 3 for "Document expiration date" if default Category "Document Type Details" is used. Used by CS 26.4 and later - older versions ignore it.
+
         Returns:
             dict: the result of the action. I.e. {'ok': True, 'statusCode': 200, 'updatedAttributeIds': [2], 'updatedAttributeNames': ['Date of Origin']}
 
@@ -2714,7 +2753,8 @@ class CSRestAPI:
             apiendpoint = f'v2/smartdocumenttypes/rules/{rule_id}/bots/completenesscheck'
         url = urllib.parse.urljoin(base_url, apiendpoint)
 
-        data = {'validity_required': validity_required, 'based_on_attribute': str(based_on_attribute), 'validity_years': num_years, 'validity_months': str(num_months), 'bot_action': bot_action}
+        # 'expiration_attrid' is a required parameter in CS 26.4 and later
+        data = {'validity_required': validity_required, 'based_on_attribute': str(based_on_attribute), 'expiration_attrid': str(expiration_attribute) if expiration_attribute else '', 'validity_years': num_years, 'validity_months': str(num_months), 'bot_action': bot_action}
         params = {'body': json.dumps(data)}
 
         res = self.call_put(url, params)
@@ -3032,7 +3072,7 @@ class CSRestAPI:
 
         return retval
 
-    def smartdoctype_rule_reminder_save(self, base_url_cs: str, rule_id: int, is_reminder: bool, bot_action: str) -> dict:
+    def smartdoctype_rule_reminder_save(self, base_url_cs: str, rule_id: int, is_reminder: bool, bot_action: str, priority: int = 50, activation: int = 0, activation_unit: int = 1, assignees: list = None, escalation_enabled: bool = False, escalation: int = 0, escalation_unit: int = 1, escalation_when: int = 1, escalation_business_day: bool = False, escalation_changeable: bool = False, escalation_assignees: list = None) -> dict:
         """ Add/update the Reminder tab for a Smart Document Type Rule
 
         Args:
@@ -3048,6 +3088,39 @@ class CSRestAPI:
             bot_action (str):
                 The action: use 'add' to create the tab or 'update' to update the values.
 
+            priority (int, optional):
+                The priority of the reminder: 100 = High, 50 = Medium (default), 0 = Low. Used by CS 26.2 and later - as all following parameters. Older versions ignore them.
+
+            activation (int, optional):
+                The number of units after which the reminder gets active. Default is 0.
+
+            activation_unit (int, optional):
+                The unit of the activation: 1 = Day(s) (default), 2 = Week(s), 3 = Month(s), 4 = Year(s).
+
+            assignees (list, optional):
+                The IDs of the users/groups/roles (of the workspace template) which get the reminder. I.e. [2001]
+
+            escalation_enabled (bool, optional):
+                Enable the escalation. Default is False.
+
+            escalation (int, optional):
+                The number of units for the escalation. Default is 0.
+
+            escalation_unit (int, optional):
+                The unit of the escalation: 1 = Day(s) (default), 2 = Week(s), 3 = Month(s), 4 = Year(s).
+
+            escalation_when (int, optional):
+                1 = prior to (default), -1 = after.
+
+            escalation_business_day (bool, optional):
+                The escalation date must be a business day. Default is False.
+
+            escalation_changeable (bool, optional):
+                The escalation is changeable. Default is False.
+
+            escalation_assignees (list, optional):
+                The IDs of the users/groups/roles (of the workspace template) which get the escalation. I.e. [2001]
+
         Returns:
             dict: the result of the action. I.e. {'ok': True, 'statusCode': 200}
 
@@ -3061,7 +3134,18 @@ class CSRestAPI:
             apiendpoint = f'v2/smartdocumenttypes/rules/{rule_id}/bots/reminder'
         url = urllib.parse.urljoin(base_url, apiendpoint)
 
-        data = {'rstype': is_reminder, 'bot_action': bot_action}
+        assignees = assignees if assignees else []
+        escalation_assignees = escalation_assignees if escalation_assignees else []
+        members_data = []
+        for grp in assignees + [member for member in escalation_assignees if member not in assignees]:
+            grp_details = self.member_get(base_url_cs, grp)
+            memb = grp_details.copy()
+            memb['data'] = {}
+            memb['data']['properties'] = grp_details.copy()
+            members_data.append(memb)
+
+        # CS 25.4 and prior only read 'rstype' - CS 26.2 and later require the further parameters
+        data = {'rstype': is_reminder, 'priority': str(priority), 'activation': str(activation), 'activation_unit': str(activation_unit), 'escalation_enabled': escalation_enabled, 'escalation': str(escalation), 'escalation_unit': str(escalation_unit), 'escalation_when': str(escalation_when), 'escalation_business_day': escalation_business_day, 'escalation_changeable': escalation_changeable, 'member_assignee': assignees, 'member_esc_assignee': escalation_assignees, 'membersData': members_data, 'bot_action': bot_action}
         params = {'body': json.dumps(data)}
 
         res = self.call_put(url, params)
@@ -3114,6 +3198,10 @@ class CSRestAPI:
     def smartdoctype_rule_reviewuploads_save(self, base_url_cs: str, rule_id: int, review_required: bool, review_text: str, members: list, bot_action: str) -> dict:
         """ Add/update the Review Upload tab for a Smart Document Type Rule
 
+        OBSOLETE: the 'Review uploads' bot is replaced by 'Upload with approval' - use smartdoctype_rule_uploadapproval_save() instead.
+        Since CS 25.4 the bot can be disabled on the system (it is on a fresh CS 26.4 installation); the call is then rejected with 'Review uploads bot is not supported'.
+        The function is kept for older Content Server versions.
+
         Args:
             base_url_cs (str):
                 The URL to be called. I.e. http://content-server/otcs/cs.exe
@@ -3137,6 +3225,8 @@ class CSRestAPI:
             dict: the result of the action. I.e. {'ok': True, 'statusCode': 200}
 
         """
+        self.__obsolete('smartdoctype_rule_reviewuploads_save', "The 'Review uploads' bot is replaced by 'Upload with approval' - use smartdoctype_rule_uploadapproval_save().")
+
         if self.__logger:
             self.__logger.debug(f'smartdoctype_rule_reviewuploads_save() start: {locals()}')
         retval = {}
@@ -3171,6 +3261,10 @@ class CSRestAPI:
     def smartdoctype_rule_reviewuploads_delete(self, base_url_cs: str, rule_id: int) -> dict:
         """ Delete the Review Upload tab from a Smart Document Type Rule
 
+        OBSOLETE: the 'Review uploads' bot is replaced by 'Upload with approval' - use smartdoctype_rule_uploadapproval_delete() instead.
+        Since CS 25.4 the bot can be disabled on the system (it is on a fresh CS 26.4 installation); the call is then rejected with 'Review uploads bot is not supported'.
+        The function is kept for older Content Server versions.
+
         Args:
             base_url_cs (str):
                 The URL to be called. I.e. http://content-server/otcs/cs.exe
@@ -3182,6 +3276,8 @@ class CSRestAPI:
             dict: the result of the action. I.e. {'ok': True, 'statusCode': 200}
 
         """
+        self.__obsolete('smartdoctype_rule_reviewuploads_delete', "The 'Review uploads' bot is replaced by 'Upload with approval' - use smartdoctype_rule_uploadapproval_delete().")
+
         if self.__logger:
             self.__logger.debug(f'smartdoctype_rule_reviewuploads_delete() start: {locals()}')
         retval = {}
@@ -3391,6 +3487,146 @@ class CSRestAPI:
 
         return retval
 
+    def smartdoctype_rule_bot_form_get(self, base_url_cs: str, rule_id: int, bot_keys: list, for_create: bool) -> list:
+        """ Get the form (data, schema and options) of one or several tabs (bots) of a Smart Document Type Rule.
+        Use it to find out which parameters a bot expects on your Content Server version - especially for the bots added in newer versions:
+        'signer' (CS 26.2 and later), 'permissions' and 'renamedocument' (CS 26.4 and later).
+
+        Args:
+            base_url_cs (str):
+                The URL to be called. I.e. http://content-server/otcs/cs.exe
+
+            rule_id (int):
+                The Rule ID to get the forms.
+
+            bot_keys (list):
+                The keys of the bots. I.e. ['renamedocument']. Known keys: context, makemandatory, completenesscheck, createdocument, uploadcontrol, uploadwithapproval, reminder, deletecontrol, deletewithapproval, signer, permissions, renamedocument
+
+            for_create (bool):
+                True: get the form with the default values to add the bot to the rule. False: get the form of the bots which are already added to the rule.
+
+        Returns:
+            list: the forms. I.e. [{'bot_key': 'renamedocument', 'title': 'Rename document', 'data': {'rename_rule_expression': ''}, 'schema': {...}, 'options': {...}}]
+
+        """
+        if self.__logger:
+            self.__logger.debug(f'smartdoctype_rule_bot_form_get() start: {locals()}')
+
+        retval = []
+        base_url = self.__check_url(base_url_cs)
+        apiendpoint = f'api/v2/smartdocumenttypes/rules/{rule_id}/bots'
+        if self.__apim_enabled:
+            apiendpoint = f'v2/smartdocumenttypes/rules/{rule_id}/bots'
+        url = urllib.parse.urljoin(base_url, apiendpoint)
+
+        params = {'bot_key': bot_keys}
+        if for_create:
+            params['action'] = 'create'
+
+        # CS 26.2 and later read the Referer header to build the form of the bot 'createdocument' - without it the response is empty
+        res = self.call_get(url, params, {'Referer': urllib.parse.urljoin(base_url, 'app')})
+
+        if res:
+            jres = json.loads(res)
+
+            if jres and jres.get('results', {}) and jres['results'].get('forms', []):
+                retval = jres['results'].get('forms', [])
+
+        if self.__logger:
+            self.__logger.debug(f'smartdoctype_rule_bot_form_get() finished: {retval}')
+
+        return retval
+
+    def smartdoctype_rule_bot_save(self, base_url_cs: str, rule_id: int, bot_key: str, data: dict, bot_action: str) -> dict:
+        """ Add/update any tab (bot) of a Smart Document Type Rule with the parameters of the bot.
+        Use it for bots without an own function: 'signer' (CS 26.2 and later), 'permissions' and 'renamedocument' (CS 26.4 and later).
+        The expected parameters are returned by smartdoctype_rule_bot_form_get().
+
+        Args:
+            base_url_cs (str):
+                The URL to be called. I.e. http://content-server/otcs/cs.exe
+
+            rule_id (int):
+                The Rule ID to update.
+
+            bot_key (str):
+                The key of the bot. I.e. 'renamedocument'
+
+            data (dict):
+                The parameters of the bot. I.e. {'rename_rule_expression': ''}
+
+            bot_action (str):
+                The action: use 'add' to create the tab or 'update' to update the values.
+
+        Returns:
+            dict: the result of the action. I.e. {'ok': True, 'statusCode': 200}
+
+        """
+        if self.__logger:
+            self.__logger.debug(f'smartdoctype_rule_bot_save() start: {locals()}')
+
+        retval = {}
+        base_url = self.__check_url(base_url_cs)
+        apiendpoint = f'api/v2/smartdocumenttypes/rules/{rule_id}/bots/{bot_key}'
+        if self.__apim_enabled:
+            apiendpoint = f'v2/smartdocumenttypes/rules/{rule_id}/bots/{bot_key}'
+        url = urllib.parse.urljoin(base_url, apiendpoint)
+
+        bot_data = data.copy() if data else {}
+        bot_data['bot_action'] = bot_action
+
+        params = {'body': json.dumps(bot_data)}
+
+        res = self.call_put(url, params)
+
+        jres = json.loads(res)
+
+        retval = jres.get('results', {})
+
+        if self.__logger:
+            self.__logger.debug(f'smartdoctype_rule_bot_save() finished: {retval}')
+
+        return retval
+
+    def smartdoctype_rule_bot_delete(self, base_url_cs: str, rule_id: int, bot_key: str) -> dict:
+        """ Delete any tab (bot) from a Smart Document Type Rule.
+        Use it for bots without an own function: 'signer' (CS 26.2 and later), 'permissions' and 'renamedocument' (CS 26.4 and later).
+
+        Args:
+            base_url_cs (str):
+                The URL to be called. I.e. http://content-server/otcs/cs.exe
+
+            rule_id (int):
+                The Rule ID to update.
+
+            bot_key (str):
+                The key of the bot. I.e. 'renamedocument'
+
+        Returns:
+            dict: the result of the action. I.e. {'ok': True, 'statusCode': 200}
+
+        """
+        if self.__logger:
+            self.__logger.debug(f'smartdoctype_rule_bot_delete() start: {locals()}')
+
+        retval = {}
+        base_url = self.__check_url(base_url_cs)
+        apiendpoint = f'api/v2/smartdocumenttypes/rules/{rule_id}/bots/{bot_key}'
+        if self.__apim_enabled:
+            apiendpoint = f'v2/smartdocumenttypes/rules/{rule_id}/bots/{bot_key}'
+        url = urllib.parse.urljoin(base_url, apiendpoint)
+
+        res = self.call_delete(url)
+
+        jres = json.loads(res)
+
+        retval = jres.get('results', {})
+
+        if self.__logger:
+            self.__logger.debug(f'smartdoctype_rule_bot_delete() finished: {retval}')
+
+        return retval
+
     def businessworkspace_search(self, base_url_cs: str, logical_system: str, bo_type: str, bo_id: str, page: int) -> dict:
         """ Search for a Business Workspace by Business Object Type and ID
 
@@ -3423,7 +3659,7 @@ class CSRestAPI:
             apiendpoint = f'v2/businessworkspaces'
         url = urllib.parse.urljoin(base_url, apiendpoint)
 
-        params = { 'where_ext_system_id': logical_system, 'where_bo_type': bo_type, 'where_bo_id': bo_id, 'expanded_view': 0, 'page': page, 'limit': 200 }
+        params = { 'where_ext_system_id': logical_system, 'where_bo_type': bo_type, 'where_bo_id': bo_id, 'expanded_view': 0, 'page': page if page and page > 0 else 1, 'limit': 200 }
 
         res = self.call_get(url, params)
 
@@ -3476,6 +3712,9 @@ class CSRestAPI:
             for item in jres.get('results', []):
                 if item.get('data', {}) and item.get('data', {}).get('properties', {}):
                     line = {'classification_id': item["data"]["properties"].get("classification_id"), 'classification_name': item["data"]["properties"].get("classification_name"), 'classification_description': item["data"]["properties"].get("classification_description"), 'category_id': item["data"]["properties"].get("category_id"), 'location': item["data"]["properties"].get("location"), 'document_generation': item["data"]["properties"].get("document_generation"), 'required': item["data"]["properties"].get("required"), 'template_id': item["data"]["properties"].get("template_id")}
+                    if 'category_ids' in item["data"]["properties"]:
+                        # CS 26.4 and later: the based on category and the additional categories of the document type
+                        line['category_ids'] = item["data"]["properties"].get("category_ids")
                     retval.append(line)
 
         if self.__logger:
@@ -3526,6 +3765,9 @@ class CSRestAPI:
     def businessworkspace_hr_upload_file_depricated(self, base_url_cs: str, logical_system: str, bo_type: str, bo_id: str, local_folder: str, local_filename: str, remote_filename: str, document_type: str, date_of_origin: datetime) -> int:
         """ Upload Document into HR workspace from a Local File. Used in CS Version 24.2 and prior.
 
+        OBSOLETE: one-shot endpoint v2/businessobjects/<logical_system>/<bo_type>/<bo_id>/hrdocuments. It is still available in CS 26.4,
+        but businessworkspace_hr_upload_file() is the way to go since CS 24.3.
+
         Args:
             base_url_cs (str):
                 The URL to be called. I.e. http://content-server/otcs/cs.exe
@@ -3558,6 +3800,8 @@ class CSRestAPI:
             int: the new node id of the uploaded document
 
         """
+        self.__obsolete('businessworkspace_hr_upload_file_depricated', 'Use businessworkspace_hr_upload_file() for CS 24.3 and later.')
+
         if self.__logger:
             self.__logger.debug(f'businessworkspace_hr_upload_file_depricated() start: {locals()}')
         retval = -1
@@ -3585,6 +3829,9 @@ class CSRestAPI:
 
     def businessworkspace_hr_upload_bytes_depricated(self, base_url_cs: str, logical_system: str, bo_type: str, bo_id: str, content_bytes: bytes, remote_filename: str, document_type: str, date_of_origin: datetime) -> int:
         """ Upload Document into HR workspace as Byte Array. Used in CS Version 24.2 and prior.
+
+        OBSOLETE: one-shot endpoint v2/businessobjects/<logical_system>/<bo_type>/<bo_id>/hrdocuments. It is still available in CS 26.4,
+        but businessworkspace_hr_upload_bytes() is the way to go since CS 24.3.
 
         Args:
             base_url_cs (str):
@@ -3615,6 +3862,8 @@ class CSRestAPI:
             int: the new node id of the uploaded document
 
         """
+        self.__obsolete('businessworkspace_hr_upload_bytes_depricated', 'Use businessworkspace_hr_upload_bytes() for CS 24.3 and later.')
+
         if self.__logger:
             self.__logger.debug(f'businessworkspace_hr_upload_bytes_depricated() start: {locals()}')
         retval = -1
