@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = 'xecm'
-version = "26.4.0"
+version = "26.4.1"
 authors = [
   { name="Philipp Egger", email="philipp.egger@handel-it.com" },
 ]

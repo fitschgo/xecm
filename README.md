@@ -5,7 +5,7 @@ The API documentation is available on [OpenText Developer](https://developer.ope
 A detailed documentation of this package is available [on GitHub](https://github.com/fitschgo/xecm).
 Our Homepage is: [xECM SuccessFactors Knowledge](https://www.xecm-successfactors.com/xecm-knowledge.html)
 
-Version 26.4 is tested against Content Server 25.4 and 26.4 - see [What is new in 26.4](#what-is-new-in-264) and [Obsolete REST API endpoints](#obsolete-rest-api-endpoints).
+Version 26.4 is tested against Content Server 25.4 and 26.4 - see [What is new in 26.4.1](#what-is-new-in-2641), [What is new in 26.4](#what-is-new-in-264) and [Obsolete REST API endpoints](#obsolete-rest-api-endpoints).
 
 # Quick start
 
@@ -50,6 +50,8 @@ if __name__ == '__main__':
         # }
     except xecm.LoginTimeoutException as lex:
         print(f'Ticket has been invalidated since last login (timeout) - do a re-login: {lex}')
+    except xecm.CSRestAPIException as rex:
+        print(f'The call was rejected with HTTP status {rex.status_code}: {rex.response_text}')
     except Exception as gex:
         print(f'General Error: {gex}')
 
@@ -58,14 +60,64 @@ if __name__ == '__main__':
 ## Available Logins: OTCSTicket, OTDSTicket or OTDS Bearer Token
 ```python
     # get OTCSTicket with username and password
-    csapi = xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, cshost, 'myuser', 's#cret', deflogger)
+    csapi = xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, f'{cshost}/otcs/cs.exe', 'myuser', 's#cret', True, deflogger)
 
     # get OTDSTicket with username and password
-    csapi = xecm.CSRestAPI(xecm.LoginType.OTDS_TICKET, dshost, 'myuser@partition', 's#cret', deflogger)
+    csapi = xecm.CSRestAPI(xecm.LoginType.OTDS_TICKET, dshost, 'myuser@partition', 's#cret', True, deflogger)
 
     # get OTDS Bearer Token with client id and client secret
-    csapi = xecm.CSRestAPI(xecm.LoginType.OTDS_BEARER, dshost, 'oauth-user', 'gU5p8....4KZ', deflogger)
+    csapi = xecm.CSRestAPI(xecm.LoginType.OTDS_BEARER, dshost, 'oauth-user', 'gU5p8....4KZ', True, deflogger)
+
+    # get OTDSTicket with client id and client secret (oAuth2 client with the scope 'otdsssoticket')
+    csapi = xecm.CSRestAPI(xecm.LoginType.OTDS_CLIENT_TICKET, dshost, 'oauth-user', 'gU5p8....4KZ', True, deflogger)
 ```
+
+## Ticket, Timeout, User-Agent and Logging
+```python
+    # read the ticket (OTCSTicket, OTDSTicket or Bearer Token - depending on the login type) and the login type
+    ticket = csapi.ticket
+    login_type = csapi.login_type
+
+    # use an existing ticket: no login is done - username and password can be left empty
+    csapi = xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, f'{cshost}/otcs/cs.exe', '', '', True, deflogger, ticket=ticket)
+
+    # replace the ticket of an existing instance - i.e. after a re-login somewhere else
+    csapi.ticket = new_ticket
+
+    # set a timeout in seconds for every call - a number or a tuple (connect timeout, read timeout). Default is None (no timeout)
+    csapi = xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, f'{cshost}/otcs/cs.exe', 'myuser', 's#cret', True, deflogger, timeout=30)
+    csapi.timeout = (5, 120)
+
+    # set an own User-Agent header - default is 'Chrome xECM'
+    csapi = xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, f'{cshost}/otcs/cs.exe', 'myuser', 's#cret', True, deflogger, user_agent='my-script/1.0')
+    csapi.user_agent = 'my-script/1.1'
+
+    # logging: tickets, tokens, passwords and client secrets are written as *** on every log level
+    logging.basicConfig(level=logging.DEBUG)
+    csapi = xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, f'{cshost}/otcs/cs.exe', 'myuser', 's#cret', True, logging.getLogger("mylogger"))
+```
+
+## Error Handling
+```python
+    import requests
+
+    try:
+        res = csapi.node_get(f'{cshost}/otcs/cs.exe', nodeId, ['id', 'name'], False, False, False)
+    except xecm.LoginTimeoutException as lex:
+        # HTTP status 401: the ticket is not valid anymore - do a re-login
+        print(f'{lex.status_code} -> {lex.url}')
+    except xecm.CSRestAPIException as rex:
+        # every other rejected call: status_code, response_text and url of the call
+        if rex.status_code == 404:
+            print(f'Node {nodeId} not found: {rex.response_text}')
+        else:
+            print(f'{rex.status_code} -> {rex.url}: {rex.response_text}')
+    except requests.exceptions.Timeout as tex:
+        # the timeout was exceeded - connection problems are raised as exceptions of the requests library
+        print(f'Timeout: {tex}')
+```
+`LoginTimeoutException` is a `CSRestAPIException`, and both are an `Exception`: existing `except` clauses keep working.
+The download functions `node_download_file()` and `node_download_bytes()` raise a `CSRestAPIException` without a status code if the connection fails.
 
 ## Node Functions (folder, document, ...)
 ```python
@@ -86,6 +138,10 @@ if __name__ == '__main__':
 
     # get sub nodes - load classifications
     res = csapi.subnodes_get(f'{cshost}/otcs/cs.exe', nodeId, ['id', 'name'], False, False, True, 1)  # page 1 contains 10 sub items
+
+    # get sub nodes - own page size, sorted, filtered by name and type: the 50 newest documents (type 144) with "Contract" in the name
+    res = csapi.subnodes_get(f'{cshost}/otcs/cs.exe', nodeId, ['id', 'name', 'modify_date'], False, False, False, 1, limit=50, sort='desc_modify_date', where_name='Contract', where_type=[144])
+    print(f"{len(res['results'])} of {res['total_count']} sub items - page {res['page']} of {res['page_total']}, {res['limit']} per page")
 
     # filter subnodes
     res = csapi.subnodes_filter(f'{cshost}/otcs/cs.exe', 30622, 'OTHCM_WS_Employee_Categories', False, True)
@@ -512,6 +568,18 @@ if __name__ == '__main__':
     # DELETE API Call
     res = self.call_delete(f'{cshost}/otcs/cs.exe/api/v2/nodes/{node_id}/categories/{category_id}')
 ```
+
+# What is new in 26.4.1
+
+- Timeout: new constructor parameter `timeout` (seconds, a number or a tuple `(connect, read)`) and property `timeout`. It is passed to every call. Default is `None` - no timeout, as before.
+- Ticket: the property `ticket` returns the OTCSTicket, OTDSTicket or Bearer Token of the login and can be set. With the new constructor parameter `ticket` an existing ticket is used and no login is done. The property `login_type` returns the login type.
+- New login type `LoginType.OTDS_CLIENT_TICKET`: OTDSTicket for an oAuth2 client (client id and client secret, scope `otdsssoticket`).
+- New exception `CSRestAPIException` with `status_code`, `response_text` and `url` - raised by every rejected call. `LoginTimeoutException` is derived from it. The texts of the messages did not change.
+- Fixed: `node_download_file()` and `node_download_bytes()` raised an `UnboundLocalError` if the connection failed.
+- Logging: tickets, tokens, passwords and client secrets are masked (`***`) in all log messages on every log level - a logger can be passed without leaking them. The message `XECMLogin successful` does not contain the ticket anymore.
+- `subnodes_get()`: new optional parameters `limit`, `sort`, `where_name` and `where_type`; the result contains `total_count`, `page` and `limit` in addition. `limit` is the page size the server used: Content Server limits the page size itself (i.e. to 100).
+- User-Agent: new constructor parameter `user_agent` and property `user_agent`. Default is `Chrome xECM`, as before.
+- All new parameters are optional: existing calls keep working.
 
 # What is new in 26.4
 

@@ -11,10 +11,30 @@ import enum
 import urllib.parse
 import json
 import os
+import re
 import warnings
 from datetime import datetime
 
-class LoginTimeoutException(Exception):
+class CSRestAPIException(Exception):
+    """ Raised when a call of the REST API failed.
+
+    Attributes:
+        status_code (int):
+            The HTTP status code of the response - None if there was no response (i.e. the connection failed).
+        response_text (str):
+            The body of the response - None if there was no response.
+        url (str):
+            The called URL.
+
+    """
+    def __init__(self, message: str = '', status_code: int = None, response_text: str = None, url: str = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.response_text = response_text
+        self.url = url
+
+class LoginTimeoutException(CSRestAPIException):
+    """ Raised when the ticket is not valid anymore (HTTP status code 401) - do a re-login. """
     pass
 
 class LoginType(enum.Enum):
@@ -22,6 +42,83 @@ class LoginType(enum.Enum):
     OTDS_TICKET = enum.auto()
     OTDS_BEARER = enum.auto()
     APIM_OTCS_TICKET = enum.auto()
+    OTDS_CLIENT_TICKET = enum.auto()
+
+# What must never be written to a log: HTTP headers and fields carrying a ticket, a token, a password or a client secret.
+_SECRET_HEADERS = ('OTCSTicket', 'OTDSTicket', 'Authorization', 'Proxy-Authorization', 'Cookie', 'Set-Cookie')
+_SECRET_FIELDS = ('password', 'pwd', 'pw_or_client_secret', 'client_secret', 'apim_client_secret', 'ticket', 'otcsticket', 'otdsticket',
+                  'token', 'access_token', 'refresh_token', 'id_token', 'authorization', 'proxy-authorization', 'cookie', 'set-cookie')
+_SECRET_MASK = '***'
+_RE_SECRET_HEADER = re.compile(r'(?im)^([ \t]*(?:' + '|'.join(re.escape(h) for h in _SECRET_HEADERS) + r')[ \t]*:[ \t]*)[^\r\n]*')
+_RE_SECRET_FIELD = re.compile(r'(?i)(?P<key>(?P<q>[\'"])(?:' + '|'.join(re.escape(f) for f in _SECRET_FIELDS) + r')(?P=q)\s*:\s*)b?(?P<v>[\'"])(?:\\.|(?!(?P=v)).)*(?P=v)', re.S)
+_RE_SECRET_FORM = re.compile(r'(?i)(?<![A-Za-z0-9_])((?:' + '|'.join(re.escape(f) for f in _SECRET_FIELDS if '-' not in f) + r')=)[^&\s\'"]*')
+_RE_SECRET_ENCODED = re.compile(r'(?i)(%22(?:' + '|'.join(re.escape(f) for f in _SECRET_FIELDS) + r')%22(?:\+|%20)*%3A(?:\+|%20)*%22)(?:%5C%22|(?!%22).)*(%22)')
+
+def _mask_secrets(text, secrets = None) -> str:
+    """ Mask tickets, tokens, passwords and client secrets in a text which is written to a log.
+
+    Args:
+        text (str):
+            The text to be logged.
+        secrets (iterable, optional):
+            Known secret values (i.e. the ticket of the current login) which are masked wherever they appear.
+
+    Returns:
+        str: the text without secrets
+
+    """
+    retval = text if isinstance(text, str) else str(text)
+    # known values first: they can appear anywhere (i.e. in a response or in an error message)
+    if secrets:
+        for secret in sorted((x for x in secrets if x), key=len, reverse=True):
+            retval = retval.replace(secret, _SECRET_MASK)
+    # HTTP headers of a printed request: OTCSTicket: xyz -> OTCSTicket: ***
+    retval = _RE_SECRET_HEADER.sub(lambda m: m.group(1) + _SECRET_MASK, retval)
+    # fields of a dict or of a JSON document: 'password': 'xyz' -> 'password': '***'
+    retval = _RE_SECRET_FIELD.sub(lambda m: m.group('key') + m.group('v') + _SECRET_MASK + m.group('v'), retval)
+    # fields of a form or of a query string: password=xyz -> password=***
+    retval = _RE_SECRET_FORM.sub(lambda m: m.group(1) + _SECRET_MASK, retval)
+    # fields of a JSON document inside of a form field (i.e. body={"password":"xyz"} is sent URL encoded)
+    retval = _RE_SECRET_ENCODED.sub(lambda m: m.group(1) + _SECRET_MASK + m.group(2), retval)
+    return retval
+
+class _MaskedLogger:
+    """ The logger used inside of CSRestAPI: it masks the secrets of every message and passes it on to the logger of the caller. """
+
+    def __init__(self, logger, secrets: set) -> None:
+        self.__target = logger
+        self.__secrets = secrets
+
+    def __write(self, level: int, method: str, msg, args, kwargs) -> None:
+        enabled = getattr(self.__target, 'isEnabledFor', None)
+        if callable(enabled) and not enabled(level):
+            return
+        args = tuple(_mask_secrets(a, self.__secrets) if isinstance(a, (str, bytes, dict, list, tuple)) else a for a in args)
+        if isinstance(self.__target, (logging.Logger, logging.LoggerAdapter)) and 'stacklevel' not in kwargs:
+            # the log record names the function of CSRestAPI which wrote the message - not this class
+            kwargs['stacklevel'] = 3
+        getattr(self.__target, method)(_mask_secrets(msg, self.__secrets), *args, **kwargs)
+
+    def debug(self, msg, *args, **kwargs) -> None:
+        self.__write(logging.DEBUG, 'debug', msg, args, kwargs)
+
+    def info(self, msg, *args, **kwargs) -> None:
+        self.__write(logging.INFO, 'info', msg, args, kwargs)
+
+    def warning(self, msg, *args, **kwargs) -> None:
+        self.__write(logging.WARNING, 'warning', msg, args, kwargs)
+
+    def error(self, msg, *args, **kwargs) -> None:
+        self.__write(logging.ERROR, 'error', msg, args, kwargs)
+
+    def critical(self, msg, *args, **kwargs) -> None:
+        self.__write(logging.CRITICAL, 'critical', msg, args, kwargs)
+
+    def exception(self, msg, *args, **kwargs) -> None:
+        self.__write(logging.ERROR, 'exception', msg, args, kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self.__target, name)
 
 class CSRestAPI:
     """ Do Login and get OTCSTicket, OTDSTicket or Bearer Token """
@@ -39,6 +136,7 @@ class CSRestAPI:
     __apim_scope = ''
     __apim_bearer_token = ''
     __verify_ssl = True
+    __timeout = None
     __login_type: LoginType
     __volumes_hash = {}
     __category_hash = {}
@@ -55,13 +153,16 @@ class CSRestAPI:
         apim_grant_type='',
         apim_client_id='',
         apim_client_secret='',
-        apim_scope=''
+        apim_scope='',
+        timeout=None,
+        ticket='',
+        user_agent='Chrome xECM'
     ) -> None:
         """Initialize the XECMLogin class.
 
         Args:
             login_type (LoginType):
-                The type of login OTCSTicket, OTDSTicket or OTDSBearerToken
+                The type of login OTCSTicket, OTDSTicket, OTDSBearerToken or OTDSTicket of an oAuth2 client (OTDS_CLIENT_TICKET)
             login_url (str):
                 The base URL of the OTCS or OTDS Server.
             user_or_client_id (str):
@@ -71,7 +172,7 @@ class CSRestAPI:
             verify_ssl (bool):
                 Should the SSL Certificate be verified
             logger (logging.Logger, optional - set to None if not needed):
-                The logging object to use for all log messages.
+                The logging object to use for all log messages. Tickets, tokens, passwords and client secrets are masked in all log messages.
             apim_login_url (str):
                 The Azure Login URL i.e. https://login.microsoftonline.com/<uid>/v2.0/token
             apim_grant_type (str):
@@ -82,16 +183,27 @@ class CSRestAPI:
                 The client_secret
             apim_scope (str):
                 The scope - i.e. api://<uid>/.default
+            timeout (float or tuple, optional):
+                The timeout in seconds for every call - a number or a tuple (connect timeout, read timeout). None (default) means no timeout.
+            ticket (str, optional):
+                An existing OTCSTicket, OTDSTicket or Bearer Token (depending on the login_type). If set, no login is done - username and password can be left empty.
+            user_agent (str, optional):
+                The User-Agent header sent with every call. Default is 'Chrome xECM'.
 
         """
+        # the secrets of this instance - they are masked in every log message
+        self.__secrets = set()
         try:
             # check logger
             if logger:
-                self.__logger = logger
+                self.__logger = _MaskedLogger(logger, self.__secrets)
             else:
                 self.__logger = None
 
             self.__verify_ssl = verify_ssl
+            self.__timeout = timeout
+            if user_agent:
+                self.__useragent = user_agent
 
             self.__login_type = login_type
 
@@ -99,27 +211,12 @@ class CSRestAPI:
             self.__base_url = self.__check_url(login_url)
             self.__usr = user_or_client_id
             self.__pwd = pw_or_client_secret
+            self.__remember_secret(self.__pwd)
+            if self.__usr and self.__pwd:
+                # the client id and the client secret are sent as basic authentication
+                self.__remember_secret(base64.b64encode(f'{self.__usr}:{self.__pwd}'.encode('utf-8')).decode())
 
-            # check login_type OTCS_TICKET or OTDS_TICKET or OTDS_BEARER (default)
-            if self.__login_type == LoginType.OTCS_TICKET:
-                if self.__logger:
-                    self.__logger.info(f'Create OTCSTicket with username and password.')
-                self.__ticket = self.__otcs_login(self.__usr, self.__pwd)
-                if self.__logger:
-                    self.__logger.info(f'OTCSTicket created.')
-            elif self.__login_type == LoginType.OTDS_TICKET:
-                if self.__logger:
-                    self.__logger.info(f'Create OTDSTicket with username and password.')
-                self.__ticket = self.__otds_login(self.__usr, self.__pwd)
-                if self.__logger:
-                    self.__logger.info(f'OTDSTicket created.')
-            elif self.__login_type == LoginType.OTDS_BEARER:
-                if self.__logger:
-                    self.__logger.info(f'Create Bearer Token in OTDS with client_id and client_secret.')
-                self.__ticket = self.__otds_token(self.__usr, self.__pwd)
-                if self.__logger:
-                    self.__logger.info(f'Bearer Token created.')
-            elif self.__login_type == LoginType.APIM_OTCS_TICKET:
+            if self.__login_type == LoginType.APIM_OTCS_TICKET:
                 # check additional parameters
                 if apim_login_url and apim_grant_type and apim_client_id and apim_client_secret and apim_scope:
                     self.__apim_enabled = True
@@ -128,6 +225,7 @@ class CSRestAPI:
                     self.__apim_client_id = apim_client_id
                     self.__apim_client_secret = apim_client_secret
                     self.__apim_scope = apim_scope
+                    self.__remember_secret(self.__apim_client_secret)
                 else:
                     raise Exception('Please provide all apim_* parameters')
 
@@ -135,23 +233,123 @@ class CSRestAPI:
                     self.__logger.info(f'Create Azure APIM Token client_id and client_secret.')
 
                 self.__apim_bearer_token = self.__apim_token(self.__apim_client_id, self.__apim_client_secret)
+                self.__remember_secret(self.__apim_bearer_token)
+            elif self.__login_type not in (LoginType.OTCS_TICKET, LoginType.OTDS_TICKET, LoginType.OTDS_BEARER, LoginType.OTDS_CLIENT_TICKET):
+                raise Exception('LoginType not supported.')
 
+            if ticket:
+                # use the given ticket or token - no login
+                if self.__logger:
+                    self.__logger.info(f'Use the given ticket - no login.')
+                self.ticket = ticket
+            # check login_type OTCS_TICKET or OTDS_TICKET or OTDS_BEARER (default)
+            elif self.__login_type == LoginType.OTCS_TICKET or self.__login_type == LoginType.APIM_OTCS_TICKET:
                 if self.__logger:
                     self.__logger.info(f'Create OTCSTicket with username and password.')
-                self.__ticket = self.__otcs_login(self.__usr, self.__pwd)
+                self.ticket = self.__otcs_login(self.__usr, self.__pwd)
                 if self.__logger:
                     self.__logger.info(f'OTCSTicket created.')
-            else:
-                raise Exception('LoginType not supported.')
+            elif self.__login_type == LoginType.OTDS_TICKET:
+                if self.__logger:
+                    self.__logger.info(f'Create OTDSTicket with username and password.')
+                self.ticket = self.__otds_login(self.__usr, self.__pwd)
+                if self.__logger:
+                    self.__logger.info(f'OTDSTicket created.')
+            elif self.__login_type == LoginType.OTDS_BEARER:
+                if self.__logger:
+                    self.__logger.info(f'Create Bearer Token in OTDS with client_id and client_secret.')
+                self.ticket = self.__otds_token(self.__usr, self.__pwd)
+                if self.__logger:
+                    self.__logger.info(f'Bearer Token created.')
+            elif self.__login_type == LoginType.OTDS_CLIENT_TICKET:
+                if self.__logger:
+                    self.__logger.info(f'Create OTDSTicket in OTDS with client_id and client_secret.')
+                self.ticket = self.__otds_token(self.__usr, self.__pwd, 'otdsssoticket')
+                if self.__logger:
+                    self.__logger.info(f'OTDSTicket created.')
 
         except Exception as innerErr:
             error_message = f'XECMLogin Error during init: {innerErr}.'
             if self.__logger:
                 self.__logger.info(error_message)
-            raise Exception(error_message)
+            raise CSRestAPIException(error_message, getattr(innerErr, 'status_code', None), getattr(innerErr, 'response_text', None), getattr(innerErr, 'url', None))
 
         if self.__logger:
-            self.__logger.info(f'XECMLogin successful: {self.__ticket}')
+            self.__logger.info(f'XECMLogin successful.')
+
+    @property
+    def ticket(self) -> str:
+        """ The OTCSTicket, OTDSTicket or Bearer Token of the current login (depending on the login_type). It can be set to use an existing or a refreshed ticket. """
+        return self.__ticket
+
+    @ticket.setter
+    def ticket(self, value: str) -> None:
+        self.__ticket = value if value else ''
+        self.__remember_secret(self.__ticket)
+
+    @property
+    def login_type(self) -> LoginType:
+        """ The type of login this instance uses. """
+        return self.__login_type
+
+    @property
+    def timeout(self):
+        """ The timeout in seconds for every call - a number or a tuple (connect timeout, read timeout). None means no timeout. """
+        return self.__timeout
+
+    @timeout.setter
+    def timeout(self, value) -> None:
+        self.__timeout = value
+
+    @property
+    def user_agent(self) -> str:
+        """ The User-Agent header sent with every call. """
+        return self.__useragent
+
+    @user_agent.setter
+    def user_agent(self, value: str) -> None:
+        self.__useragent = value if value else 'Chrome xECM'
+
+    def __remember_secret(self, value: str) -> None:
+        """Remember a secret (ticket, token, password, client secret) to mask it in every log message.
+
+        Args:
+            value (str):
+                The secret.
+
+        Returns:
+            None
+
+        """
+        if value and isinstance(value, str) and len(value) >= 4:
+            self.__secrets.add(value)
+            # the same value as it is written in a form or in a query string
+            self.__secrets.add(urllib.parse.quote(value, safe=''))
+            self.__secrets.add(urllib.parse.quote_plus(value))
+
+    def __add_auth_headers(self, req_headers: dict) -> None:
+        """Add the header(s) which authenticate a call - depending on the login_type.
+
+        Args:
+            req_headers (dict):
+                The HTTP headers of the call.
+
+        Returns:
+            None
+
+        """
+        if self.__login_type == LoginType.OTCS_TICKET or self.__login_type == LoginType.APIM_OTCS_TICKET:
+            if self.__apim_enabled:
+                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
+            req_headers['OTCSTicket'] = self.__ticket
+        elif self.__login_type == LoginType.OTDS_TICKET or self.__login_type == LoginType.OTDS_CLIENT_TICKET:
+            if self.__apim_enabled:
+                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
+            req_headers['OTDSTicket'] = self.__ticket
+        elif self.__login_type == LoginType.OTDS_BEARER:
+            req_headers['Authorization'] = f'Bearer {self.__ticket}'
+        else:
+            raise Exception('LoginType not supported.')
 
     def __otcs_login(self, username: str, password: str) -> str:
         """Do login at Content Server and return the OTCSTicket.
@@ -180,7 +378,7 @@ class CSRestAPI:
         req_headers = {'User-Agent': self.__useragent, 'Content-Type': 'application/x-www-form-urlencoded'}
         if self.__apim_enabled:
             req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        r = requests.post(url=url, data=params, headers=req_headers, verify=self.__verify_ssl)
+        r = requests.post(url=url, data=params, headers=req_headers, verify=self.__verify_ssl, timeout=self.__timeout)
 
         if self.__logger:
             self.__pretty_print_POST(r.request)
@@ -199,19 +397,19 @@ class CSRestAPI:
                 error_message = f'Login Error OTCSTicket on {url} on Result Parse: {innerErr}. Response was {r_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
             if otcsticket == '':
                 error_message = f'Login Error on {url}: no OTCS ticket created. Response was {r_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
         else:
             error_message = f'Login Error on {url}: {r.status_code} {r.text}'
             if self.__logger:
                 self.__logger.error(error_message)
-            raise Exception(error_message)
+            raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
         return otcsticket
 
@@ -243,7 +441,7 @@ class CSRestAPI:
         req_headers = {'User-Agent': self.__useragent, 'Content-Type': 'application/json;charset=utf-8'}
         if self.__apim_enabled:
             req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        r = requests.post(url=url, data=json.dumps(params), headers=req_headers, verify=self.__verify_ssl)
+        r = requests.post(url=url, data=json.dumps(params), headers=req_headers, verify=self.__verify_ssl, timeout=self.__timeout)
 
         if self.__logger:
             self.__pretty_print_POST(r.request)
@@ -262,33 +460,35 @@ class CSRestAPI:
                 error_message = f'Login Error OTDSTicket on {url} on Result Parse: {innerErr}. Response was {r_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
             if otdsticket == '':
                 error_message = f'Login Error on {url}: no OTDS ticket created. Response was {r_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
         else:
             error_message = f'Login Error on {url}: {r.status_code} {r.text}'
             if self.__logger:
                 self.__logger.error(error_message)
-            raise Exception(error_message)
+            raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
         return otdsticket
 
-    def __otds_token(self, client_id: str, client_secret: str) -> str:
-        """Do login at OTDS and return the Bearer Token.
+    def __otds_token(self, client_id: str, client_secret: str, scope: str = '') -> str:
+        """Do login at OTDS and return the Bearer Token - or the OTDSTicket of the oAuth2 client if the scope is 'otdsssoticket'.
 
         Args:
             client_id (str):
                 The client id of the OTDS oAuth2 client.
             client_secret (str):
                 The client secret of the OTDS oAuth2 client.
+            scope (str, optional):
+                The scope of the token. With 'otdsssoticket' OTDS returns an OTDSTicket instead of a Bearer Token.
 
         Returns:
-            str: Bearer Token
+            str: Bearer Token or OTDSTicket
 
         """
 
@@ -298,10 +498,15 @@ class CSRestAPI:
         url = urllib.parse.urljoin(self.__base_url, apiendpoint)
 
         params = { 'grant_type': 'client_credentials', 'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token' }
+        token_name = 'OTDS Bearer Token'
+        if scope:
+            params['scope'] = scope
+            if scope == 'otdsssoticket':
+                token_name = 'OTDS ticket'
 
         # do REST API call to CS
         req_headers = {'User-Agent': self.__useragent, 'Content-Type': 'application/x-www-form-urlencoded'}
-        r = requests.post(url=url, data=params, headers=req_headers, auth=(client_id, client_secret), verify=self.__verify_ssl)
+        r = requests.post(url=url, data=params, headers=req_headers, auth=(client_id, client_secret), verify=self.__verify_ssl, timeout=self.__timeout)
 
         if self.__logger:
             self.__pretty_print_POST(r.request)
@@ -320,19 +525,19 @@ class CSRestAPI:
                 error_message = f'Login Error Bearer Token on {url} on Result Parse: {innerErr}. Response was {r_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
             if bearer_token == '':
-                error_message = f'Login Error on {url}: no OTDS Bearer Token created. Response was {r_text}'
+                error_message = f'Login Error on {url}: no {token_name} created. Response was {r_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
         else:
             error_message = f'Login Error on {url}: {r.status_code} {r.text}'
             if self.__logger:
                 self.__logger.error(error_message)
-            raise Exception(error_message)
+            raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
         return bearer_token
 
@@ -357,8 +562,8 @@ class CSRestAPI:
         params = { 'grant_type': self.__apim_grant_type, 'client_id': client_id, 'client_secret': client_secret, 'scope': self.__apim_scope }
 
         # do REST API call to CS
-        #r = requests.post(url=url, data=params, headers={'User-Agent': self.__useragent, 'Content-Type': 'application/x-www-form-urlencoded'}, auth=(client_id, client_secret), verify=self.__verify_ssl)
-        r = requests.post(url=url, data=params, headers={'User-Agent': self.__useragent, 'Content-Type': 'application/x-www-form-urlencoded'}, verify=self.__verify_ssl)
+        #r = requests.post(url=url, data=params, headers={'User-Agent': self.__useragent, 'Content-Type': 'application/x-www-form-urlencoded'}, auth=(client_id, client_secret), verify=self.__verify_ssl, timeout=self.__timeout)
+        r = requests.post(url=url, data=params, headers={'User-Agent': self.__useragent, 'Content-Type': 'application/x-www-form-urlencoded'}, verify=self.__verify_ssl, timeout=self.__timeout)
 
         if self.__logger:
             self.__pretty_print_POST(r.request)
@@ -377,19 +582,19 @@ class CSRestAPI:
                 error_message = f'Login Error Bearer Token on {url} on Result Parse: {innerErr}. Response was {r_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
             if bearer_token == '':
                 error_message = f'Login Error on {url}: no APIM Bearer Token created. Response was {r_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
         else:
             error_message = f'Login Error on {url}: {r.status_code} {r.text}'
             if self.__logger:
                 self.__logger.error(error_message)
-            raise Exception(error_message)
+            raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
         return bearer_token
 
@@ -429,6 +634,26 @@ class CSRestAPI:
                 req.method + ' ' + req.url,
                 '\r\n'.join('{}: {}'.format(k, v) for k, v in req.headers.items())
             ))
+
+    def __response_of(self, r) -> tuple:
+        """Get the status code and the body of a response - also if there is no response or if its body cannot be read anymore.
+
+        Args:
+            r (Response):
+                The response - None if the call did not get any.
+
+        Returns:
+            tuple: (status_code, response_text) - both None if there is no response
+
+        """
+        if r is None:
+            return None, None
+        response_text = None
+        try:
+            response_text = r.text
+        except Exception:
+            response_text = None
+        return r.status_code, response_text
 
     def __check_url(self, url: str) -> str:
         """Check URL for trailing / and add it if needed.
@@ -490,7 +715,7 @@ class CSRestAPI:
         req_headers = {'User-Agent': self.__useragent, 'Content-Type': 'application/json'}
         if self.__apim_enabled:
             req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        r = requests.get(url=url, headers=req_headers, verify=self.__verify_ssl)
+        r = requests.get(url=url, headers=req_headers, verify=self.__verify_ssl, timeout=self.__timeout)
 
         if self.__logger:
             self.__pretty_print_GET(r.request)
@@ -506,12 +731,12 @@ class CSRestAPI:
                 error_message = f'Error in ping() -> {url}: {innerErr}\n{r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, url)
         else:
             error_message = f'Error in ping() -> {url}: {r.status_code} {r.text}'
             if self.__logger:
                 self.__logger.error(error_message)
-            raise Exception(error_message)
+            raise CSRestAPIException(error_message, r.status_code, r.text, url)
 
         return retval
 
@@ -536,36 +761,13 @@ class CSRestAPI:
         retval = ''
 
         # do REST API call to CS
-        auth_header = ''
-        auth_ticket = ''
         req_headers = {'User-Agent': self.__useragent, 'Content-Type': 'application/json'}
-        if self.__login_type == LoginType.OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_TICKET:
-            auth_header = 'OTDSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_BEARER:
-            auth_header = 'Authorization'
-            auth_ticket = f'Bearer {self.__ticket}'
-        elif self.__login_type == LoginType.APIM_OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        else:
-            raise Exception('LoginType not supported.')
-
-        req_headers[auth_header] = auth_ticket
+        self.__add_auth_headers(req_headers)
 
         if headers:
             req_headers.update(headers)
 
-        r = requests.get(url=api_url, headers=req_headers, params=params, verify=self.__verify_ssl)
+        r = requests.get(url=api_url, headers=req_headers, params=params, verify=self.__verify_ssl, timeout=self.__timeout)
 
         if self.__logger:
             self.__pretty_print_GET(r.request)
@@ -581,18 +783,18 @@ class CSRestAPI:
                 error_message = f'Error in call_get() -> {api_url}: {innerErr}\n{r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, api_url)
         else:
             if r.status_code == 401:
                 error_message = f'Error in call_get() -> {api_url}: {r.status_code} {r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise LoginTimeoutException(error_message)
+                raise LoginTimeoutException(error_message, r.status_code, r.text, api_url)
             else:
                 error_message = f'Error in call_get() -> {api_url}: {r.status_code} {r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, api_url)
 
         return retval
 
@@ -614,33 +816,10 @@ class CSRestAPI:
         retval = ''
 
         # do REST API call to CS
-        auth_header = ''
-        auth_ticket = ''
         req_headers = {'User-Agent': self.__useragent, 'Content-Type': 'application/x-www-form-urlencoded'}
-        if self.__login_type == LoginType.OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_TICKET:
-            auth_header = 'OTDSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_BEARER:
-            auth_header = 'Authorization'
-            auth_ticket = f'Bearer {self.__ticket}'
-        elif self.__login_type == LoginType.APIM_OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        else:
-            raise Exception('LoginType not supported.')
+        self.__add_auth_headers(req_headers)
 
-        req_headers[auth_header] = auth_ticket
-
-        r = requests.post(url=api_url, headers=req_headers, data=params, verify=self.__verify_ssl)
+        r = requests.post(url=api_url, headers=req_headers, data=params, verify=self.__verify_ssl, timeout=self.__timeout)
 
         if self.__logger:
             self.__pretty_print_POST(r.request)
@@ -656,18 +835,18 @@ class CSRestAPI:
                 error_message = f'Error in call_post_form_url_encoded() -> {api_url}: {innerErr}\n{r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, api_url)
         else:
             if r.status_code == 401:
                 error_message = f'Error in call_post_form_url_encoded() -> {api_url}: {r.status_code} {r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise LoginTimeoutException(error_message)
+                raise LoginTimeoutException(error_message, r.status_code, r.text, api_url)
             else:
                 error_message = f'Error in call_post_form_url_encoded() -> {api_url}: {r.status_code} {r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, api_url)
 
         return retval
 
@@ -692,33 +871,10 @@ class CSRestAPI:
         retval = ''
 
         # do REST API call to CS
-        auth_header = ''
-        auth_ticket = ''
         req_headers = {'User-Agent': self.__useragent}
-        if self.__login_type == LoginType.OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_TICKET:
-            auth_header = 'OTDSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_BEARER:
-            auth_header = 'Authorization'
-            auth_ticket = f'Bearer {self.__ticket}'
-        elif self.__login_type == LoginType.APIM_OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        else:
-            raise Exception('LoginType not supported.')
+        self.__add_auth_headers(req_headers)
 
-        req_headers[auth_header] = auth_ticket
-
-        r = requests.post(url=api_url, headers=req_headers, data=params, files=files, verify=self.__verify_ssl)
+        r = requests.post(url=api_url, headers=req_headers, data=params, files=files, verify=self.__verify_ssl, timeout=self.__timeout)
 
         if self.__logger:
             self.__pretty_print_POST(r.request)
@@ -734,18 +890,18 @@ class CSRestAPI:
                 error_message = f'Error in call_post_form_data() -> {api_url}: {innerErr}\n{r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, api_url)
         else:
             if r.status_code == 401:
                 error_message = f'Error in call_post_form_data() -> {api_url}: {r.status_code} {r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise LoginTimeoutException(error_message)
+                raise LoginTimeoutException(error_message, r.status_code, r.text, api_url)
             else:
                 error_message = f'Error in call_post_form_data() -> {api_url}: {r.status_code} {r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, api_url)
 
         return retval
 
@@ -767,33 +923,10 @@ class CSRestAPI:
         retval = ''
 
         # do REST API call to CS
-        auth_header = ''
-        auth_ticket = ''
         req_headers = {'User-Agent': self.__useragent}
-        if self.__login_type == LoginType.OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_TICKET:
-            auth_header = 'OTDSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_BEARER:
-            auth_header = 'Authorization'
-            auth_ticket = f'Bearer {self.__ticket}'
-        elif self.__login_type == LoginType.APIM_OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        else:
-            raise Exception('LoginType not supported.')
+        self.__add_auth_headers(req_headers)
 
-        req_headers[auth_header] = auth_ticket
-
-        r = requests.put(url=api_url, headers=req_headers, data=params, verify=self.__verify_ssl)
+        r = requests.put(url=api_url, headers=req_headers, data=params, verify=self.__verify_ssl, timeout=self.__timeout)
 
         if self.__logger:
             self.__pretty_print_POST(r.request)
@@ -809,18 +942,18 @@ class CSRestAPI:
                 error_message = f'Error in call_put() -> {api_url}: {innerErr}\n{r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, api_url)
         else:
             if r.status_code == 401:
                 error_message = f'Error in call_put() -> {api_url}: {r.status_code} {r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise LoginTimeoutException(error_message)
+                raise LoginTimeoutException(error_message, r.status_code, r.text, api_url)
             else:
                 error_message = f'Error in call_put() -> {api_url}: {r.status_code} {r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, api_url)
 
         return retval
 
@@ -839,33 +972,10 @@ class CSRestAPI:
         retval = ''
 
         # do REST API call to CS
-        auth_header = ''
-        auth_ticket = ''
         req_headers = {'User-Agent': self.__useragent, 'Content-Type': 'application/json'}
-        if self.__login_type == LoginType.OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_TICKET:
-            auth_header = 'OTDSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_BEARER:
-            auth_header = 'Authorization'
-            auth_ticket = f'Bearer {self.__ticket}'
-        elif self.__login_type == LoginType.APIM_OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        else:
-            raise Exception('LoginType not supported.')
+        self.__add_auth_headers(req_headers)
 
-        req_headers[auth_header] = auth_ticket
-
-        r = requests.delete(url=api_url, headers=req_headers, verify=self.__verify_ssl)
+        r = requests.delete(url=api_url, headers=req_headers, verify=self.__verify_ssl, timeout=self.__timeout)
 
         if self.__logger:
             self.__pretty_print_GET(r.request)
@@ -881,18 +991,18 @@ class CSRestAPI:
                 error_message = f'Error in call_delete() -> {api_url}: {innerErr}\n{r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, api_url)
         else:
             if r.status_code == 401:
                 error_message = f'Error in call_delete() -> {api_url}: {r.status_code} {r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise LoginTimeoutException(error_message)
+                raise LoginTimeoutException(error_message, r.status_code, r.text, api_url)
             else:
                 error_message = f'Error in call_delete() -> {api_url}: {r.status_code} {r.text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, r.status_code, r.text, api_url)
 
         return retval
 
@@ -1319,35 +1429,16 @@ class CSRestAPI:
         apiendpoint += '/content'
         url = urllib.parse.urljoin(base_url, apiendpoint)
 
-        auth_header = ''
-        auth_ticket = ''
         req_headers = {'User-Agent': self.__useragent, 'Content-Type': 'application/json'}
-        if self.__login_type == LoginType.OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_TICKET:
-            auth_header = 'OTDSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_BEARER:
-            auth_header = 'Authorization'
-            auth_ticket = f'Bearer {self.__ticket}'
-        elif self.__login_type == LoginType.APIM_OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        else:
-            raise Exception('LoginType not supported.')
-
-        req_headers[auth_header] = auth_ticket
+        self.__add_auth_headers(req_headers)
 
         # download content into local file
+        r = None
         try:
-            with requests.get(url=url, headers=req_headers, stream=True, verify=self.__verify_ssl) as r:
+            with requests.get(url=url, headers=req_headers, stream=True, verify=self.__verify_ssl, timeout=self.__timeout) as r:
+                if not r.ok:
+                    # read the error message of the server before the connection is closed
+                    _ = r.content
                 r.raise_for_status()
                 file_size = 0
                 if self.__logger:
@@ -1367,16 +1458,20 @@ class CSRestAPI:
                     self.__logger.debug(f'-----------RESPONSE-----------\r\n{retval}')
 
         except Exception as innerErr:
-            if r.status_code == 401:
-                error_message = f'Error in node_download() - Invalid Ticket -> {url}: {innerErr}\n{r.text}'
+            # r is not set if the connection failed (i.e. the server is not reachable or the timeout is exceeded)
+            status_code, response_text = self.__response_of(r)
+            if status_code == 401:
+                error_message = f'Error in node_download() - Invalid Ticket -> {url}: {innerErr}\n{response_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise LoginTimeoutException(error_message)
+                raise LoginTimeoutException(error_message, status_code, response_text, url) from innerErr
             else:
-                error_message = f'Error in node_download() -> {url}: {innerErr}\n{r.text}'
+                error_message = f'Error in node_download() -> {url}: {innerErr}'
+                if response_text is not None:
+                    error_message += f'\n{response_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, status_code, response_text, url) from innerErr
 
         if self.__logger:
             self.__logger.debug(f'node_download_file() finished: {retval}')
@@ -1412,35 +1507,16 @@ class CSRestAPI:
         apiendpoint += '/content'
         url = urllib.parse.urljoin(base_url, apiendpoint)
 
-        auth_header = ''
-        auth_ticket = ''
         req_headers = {'User-Agent': self.__useragent, 'Content-Type': 'application/json'}
-        if self.__login_type == LoginType.OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_TICKET:
-            auth_header = 'OTDSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        elif self.__login_type == LoginType.OTDS_BEARER:
-            auth_header = 'Authorization'
-            auth_ticket = f'Bearer {self.__ticket}'
-        elif self.__login_type == LoginType.APIM_OTCS_TICKET:
-            auth_header = 'OTCSTicket'
-            auth_ticket = self.__ticket
-            if self.__apim_enabled:
-                req_headers['Authorization'] = f'Bearer {self.__apim_bearer_token}'
-        else:
-            raise Exception('LoginType not supported.')
-
-        req_headers[auth_header] = auth_ticket
+        self.__add_auth_headers(req_headers)
 
         # download content into local file
+        r = None
         try:
-            with requests.get(url=url, headers=req_headers, stream=True, verify=self.__verify_ssl) as r:
+            with requests.get(url=url, headers=req_headers, stream=True, verify=self.__verify_ssl, timeout=self.__timeout) as r:
+                if not r.ok:
+                    # read the error message of the server before the connection is closed
+                    _ = r.content
                 r.raise_for_status()
                 file_size = 0
                 if self.__logger:
@@ -1461,16 +1537,20 @@ class CSRestAPI:
                     self.__logger.debug(f'-----------RESPONSE-----------\r\n{retval}')
 
         except Exception as innerErr:
-            if r.status_code == 401:
-                error_message = f'Error in node_download_bytes() - Invalid Ticket -> {url}: {innerErr}\n{r.text}'
+            # r is not set if the connection failed (i.e. the server is not reachable or the timeout is exceeded)
+            status_code, response_text = self.__response_of(r)
+            if status_code == 401:
+                error_message = f'Error in node_download_bytes() - Invalid Ticket -> {url}: {innerErr}\n{response_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise LoginTimeoutException(error_message)
+                raise LoginTimeoutException(error_message, status_code, response_text, url) from innerErr
             else:
-                error_message = f'Error in node_download_bytes() -> {url}: {innerErr}\n{r.text}'
+                error_message = f'Error in node_download_bytes() -> {url}: {innerErr}'
+                if response_text is not None:
+                    error_message += f'\n{response_text}'
                 if self.__logger:
                     self.__logger.error(error_message)
-                raise Exception(error_message)
+                raise CSRestAPIException(error_message, status_code, response_text, url) from innerErr
 
         if self.__logger:
             self.__logger.debug(f'node_download_bytes() finished: {retval}')
@@ -1833,7 +1913,7 @@ class CSRestAPI:
 
         return retval
 
-    def subnodes_get(self, base_url_cs: str, node_id: int, filter_properties: list, load_categories: bool, load_permissions: bool, load_classifications: bool, page: int) -> dict:
+    def subnodes_get(self, base_url_cs: str, node_id: int, filter_properties: list, load_categories: bool, load_permissions: bool, load_classifications: bool, page: int, limit: int = None, sort: str = None, where_name: str = None, where_type = None) -> dict:
         """ Get Sub Nodes - optionally include property filter, load category information, load permissions, load classifications.
 
         Args:
@@ -1858,19 +1938,33 @@ class CSRestAPI:
             page (int):
                 The page number to fetch in the results
 
+            limit (int, optional):
+                The number of sub nodes per page. None (default) uses 200 - or 20 if categories or permissions and 10 if classifications are loaded.
+
+            sort (str, optional):
+                The sort order: asc_ or desc_ followed by a property. I.e. 'asc_name', 'desc_modify_date' or 'asc_type'
+
+            where_name (str, optional):
+                Only sub nodes whose name contains this text.
+
+            where_type (int or list, optional):
+                Only sub nodes of this type or of these types. I.e. 144 or [0, 144] - use -1 for all containers.
+
         Returns:
-            dict: list of sub nodes with structure: { 'results': [{ 'properties': {}, 'categories': [], 'permissions': [], 'classifications': []}], 'page_total': 0 }
+            dict: list of sub nodes with structure: { 'results': [{ 'properties': {}, 'categories': [], 'permissions': [], 'classifications': []}], 'page_total': 0, 'total_count': 0, 'page': 1, 'limit': 200 }
+            total_count is the number of all (filtered) sub nodes, limit the page size the server used - Content Server limits the page size itself (i.e. to 100).
 
         """
         if self.__logger:
             self.__logger.debug(f'subnodes_get() start: {locals()}')
-        retval = { 'results': [], 'page_total': 0 }
+        retval = { 'results': [], 'page_total': 0, 'total_count': 0, 'page': page if page and page > 0 else 1, 'limit': 0 }
         base_url = self.__check_url(base_url_cs)
         apiendpoint = f'api/v2/nodes/{node_id}/nodes'
         if self.__apim_enabled:
             apiendpoint = f'v2/nodes/{node_id}/nodes'
         url = urllib.parse.urljoin(base_url, apiendpoint)
 
+        limit_given = limit if limit and limit > 0 else None
         limit = 200
 
         params = {}
@@ -1900,9 +1994,23 @@ class CSRestAPI:
         if load_classifications:
             limit = 10
 
+        if limit_given:
+            limit = limit_given
+
         params['limit'] = limit
         if page and page > 0:
             params['page'] = page
+
+        if sort:
+            params['sort'] = sort
+
+        if where_name:
+            params['where_name'] = where_name
+
+        if where_type is not None and where_type != '' and where_type != []:
+            params['where_type'] = where_type
+
+        retval['limit'] = limit
 
         res = self.call_get(url, params)
 
@@ -1943,6 +2051,15 @@ class CSRestAPI:
 
             if jres.get('collection', {}) and jres['collection'].get('paging', {}) and jres['collection']['paging'].get('page_total'):
                 retval['page_total'] = jres['collection']['paging']['page_total']
+
+        if jres and jres.get('collection', {}) and jres['collection'].get('paging', {}):
+            paging = jres['collection']['paging']
+            if paging.get('total_count') is not None:
+                retval['total_count'] = paging['total_count']
+            if paging.get('page'):
+                retval['page'] = paging['page']
+            if paging.get('limit'):
+                retval['limit'] = paging['limit']
 
         if self.__logger:
             self.__logger.debug(f'subnodes_get() finished: {retval}')
