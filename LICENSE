@@ -1,5 +1,5 @@
 xECM Human-Use License
-Version 1.0, 30 December 2026
+Version 1.1, 30 December 2026
 
 Copyright (c) 2025-2026 Philipp Egger. All rights reserved.
 
@@ -147,8 +147,13 @@ expressly grant are reserved.
     claims for injunction, for removal and destruction (also of data sets
     and, as far as the law allows, of models and other products made with
     the Material), for information, for damages and for the surrender of
-    profits, as well as criminal complaints (in Switzerland: articles 62 et
-    seq. and 67 et seq. of the Copyright Act).
+    profits, as well as criminal complaints. Where the applicable law
+    provides them, it also includes statutory damages, enhanced or punitive
+    damages and attorneys' fees.
+
+7.3 Legal bases are in particular, in Switzerland, articles 62 et seq. and
+    67 et seq. of the Copyright Act and, in the United States, sections 501
+    et seq. and 1202 et seq. of Title 17 of the United States Code.
 
 
 8. No warranty, liability
@@ -160,14 +165,20 @@ expressly grant are reserved.
     from the Material or its use.
 
 
-9. Governing law and place of jurisdiction
+9. Choice of court and law
 
-    This license is governed by Swiss law, excluding its conflict of laws
-    rules and the United Nations Convention on Contracts for the
-    International Sale of Goods. Exclusive place of jurisdiction is the
-    domicile of the Licensor in Switzerland; mandatory places of
-    jurisdiction remain reserved. The Licensor may also take action at the
-    domicile or registered office of the infringing party.
+9.1 The choice of court and law is the Licensor's. The Licensor may take
+    action before any competent court, in Switzerland or abroad, in
+    particular at the domicile, registered office or place of business of
+    the infringing party (for example in the United States) and wherever
+    the infringement takes place or has its effects. The Licensor may claim
+    every remedy that the law applicable there provides.
+
+9.2 Claims against the Licensor are governed by Swiss law, excluding its
+    conflict of laws rules and the United Nations Convention on Contracts
+    for the International Sale of Goods. They must be brought before the
+    courts at the domicile of the Licensor in Switzerland; mandatory places
+    of jurisdiction remain reserved.
 
 
 10. Final provisions

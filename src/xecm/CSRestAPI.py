@@ -1,10 +1,10 @@
 # Copyright (c) 2025-2026 Philipp Egger. All rights reserved.
-# xECM Human-Use License 1.0 - see the file LICENSE or https://www.xecm-successfactors.com/xecm-license.html
+# xECM Human-Use License 1.1 - see the file LICENSE or https://www.xecm-successfactors.com/xecm-license.html
 # Free of charge for natural persons. No AI training and no use by AI systems. Violations will be prosecuted.
 
 __author__ = "Philipp Egger"
 __copyright__ = "Copyright (C) 2025-2026, Philipp Egger"
-__license__ = "xECM Human-Use License 1.0 (LicenseRef-xECM-Human-Use-1.0)"
+__license__ = "xECM Human-Use License 1.1 (LicenseRef-xECM-Human-Use-1.1)"
 __credits__ = ["Philipp Egger"]
 __maintainer__ = "Philipp Egger"
 __email__ = "philipp.egger@handel-it.com"
